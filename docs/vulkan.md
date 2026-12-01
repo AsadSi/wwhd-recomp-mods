@@ -43,7 +43,7 @@ filter), and `gfx/vulkan/present.cpp` draws it. The TV window title starts with 
 | Controls window, keyboard, game controllers, mouse camera, mods | yes | yes |
 | Climb mod stamina wheel | yes | yes (ported shader; not yet seen in a test run) |
 | Frame dumps `WWHD_DUMP_FRAMES`, `WWHD_DUMP_PRESENT` | yes | yes |
-| Capture frame (P) | pictures + draw log | pictures only (no draw log) |
+| Capture frame (Shift+P) | pictures + draw log | pictures only (no draw log) |
 | Screenshot key (F10, `runtime/src/screenshot.h`) | yes | yes (read back at the submission's fence, no wait) |
 | Shader head start (`--warm-shaders`) | yes | no (Vulkan keeps its own SPIR-V / pipeline caches) |
 

@@ -34,6 +34,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "mods/coop_sync.h"
+
 #include "gx2/gx2_cmd.h"
 #include "runtime.h"
 
@@ -397,7 +399,86 @@ extern "C" void hook_028766CC(Cpu* c) {
 // Pane::Draw(this, DrawInfo&): the render thread reports where each layout root is drawn. The
 // game thread can't tell: TV and GamePad layouts share DrawInfos and are recorded on threads that
 // don't bind the targets.
-namespace mods::coop::sync { bool hud_hidden(); }
+// online co-op: the other players at sea on the GamePad's sea chart (Map_00), the game's own Link mark (L_LinkPos_00)
+// drawn again for each, where the game would put it for them (its f_02678878: the area pane's place plus x * (area
+// width / 7) / 100000, minus z the same way; the heading on N_Rotate_00, shape angle * 360 / 65536 + 180). Not by the
+// game's CalculateMtx, which takes the parent's matrix and alpha from the draw it runs in (here: whichever pane was
+// worked out last): the mark's panes' own global matrices, worked out for this player's Link, are moved by the
+// difference (the whole mark across, the N_Rotate_00 part turned about its middle), drawn, and put back.
+static void coop_marks(Cpu* c, uint32_t pane, uint32_t info) {
+    using namespace aspect;
+    const auto marks = mods::coop::sync::map_marks();
+    const uint32_t parent = ld32(pane + kPaneParent), end = parent + kPaneChildren;
+    uint32_t area = 0, rot = 0;
+    for (uint32_t ch = ld32(end); ch != end && !area; ch = ld32(ch)) if (name_is(ch, "B_Area_00")) area = ch;
+    const auto find = [&](auto&& self, uint32_t p, int depth) -> uint32_t {
+        if (name_is(p, "N_Rotate_00")) return p;
+        const uint32_t e = p + kPaneChildren;
+        for (uint32_t ch = ld32(e); depth < 4 && ch != e; ch = ld32(ch)) if (const uint32_t r = self(self, ch, depth + 1)) return r;
+        return 0;
+    };
+    rot = find(find, pane, 0);
+    if (marks.empty() || !area || !rot || !(ld8(pane + kPaneFlags) & 1)) return;
+    // the mark's panes (itself and what is under it, a few levels), and which are under N_Rotate_00
+    struct Part { uint32_t p; bool turns; uint32_t m[12]; };
+    std::vector<Part> parts;
+    const auto collect = [&](auto&& self, uint32_t p, bool turns, int depth) -> void {
+        if (parts.size() >= 32) return;
+        turns |= p == rot;
+        Part q{p, turns, {}};
+        for (int i = 0; i < 12; i++) q.m[i] = ld32(p + kPaneGlobal + 4 * i);
+        parts.push_back(q);
+        const uint32_t e = p + kPaneChildren;
+        for (uint32_t ch = ld32(e); depth < 6 && ch != e; ch = ld32(ch)) self(self, ch, turns, depth + 1);
+    };
+    collect(collect, pane, false, 0);
+    const auto f = [](uint32_t u) { float v; memcpy(&v, &u, 4); return v; };
+    const auto u = [](float v) { uint32_t w; memcpy(&w, &v, 4); return w; };
+    // the parent's global matrix (layout space): a step in the mark's own translation, in global space
+    float pm[4];
+    for (int i = 0; i < 2; i++) pm[2 * i] = (float)ldf32(parent + kPaneGlobal + 16 * i), pm[2 * i + 1] = (float)ldf32(parent + kPaneGlobal + 16 * i + 4);
+    const float ax = (float)ldf32(area + kPaneTrans), ay = (float)ldf32(area + kPaneTrans + 4);
+    const float cw = (float)ldf32(area + kPaneSize) / 7, ch = (float)ldf32(area + kPaneSize + 4) / 7;
+    const float tx0 = (float)ldf32(pane + kPaneTrans), ty0 = (float)ldf32(pane + kPaneTrans + 4), r0 = (float)ldf32(rot + 0x30);
+    const Part* rp = nullptr;
+    uint32_t face = 0, face_was[4] = {};  // the face (P_MapLinkFace_00, a picture: its 4 vertex colours at +0xA8) in the player's tunic colour
+    for (const Part& q : parts) {
+        if (q.p == rot) rp = &q;
+        if (name_is(q.p, "P_MapLinkFace_00")) face = q.p;
+    }
+    if (face) for (int i = 0; i < 4; i++) face_was[i] = ld32(face + 0xA8 + 4 * i);
+    const float px = f(rp->m[3]), py = f(rp->m[7]);  // N_Rotate_00's middle, global
+    for (const auto& mk : marks) {
+        const float lx = ax + mk.x * cw / 100000 - tx0, ly = ay - mk.z * ch / 100000 - ty0;
+        const float dx = pm[0] * lx + pm[1] * ly, dy = pm[2] * lx + pm[3] * ly;
+        const float t = (mk.yaw * 360.f / 65536 + 180 - r0) * (float)M_PI / 180, cs = std::cos(t), sn = std::sin(t);
+        for (const Part& q : parts) {
+            float m[12];
+            for (int i = 0; i < 12; i++) m[i] = f(q.m[i]);
+            if (q.turns) {
+                for (int col = 0; col < 3; col++) {
+                    const float x = m[col], y = m[4 + col];
+                    m[col] = cs * x - sn * y, m[4 + col] = sn * x + cs * y;
+                }
+                const float x = m[3] - px, y = m[7] - py;
+                m[3] = px + cs * x - sn * y, m[7] = py + sn * x + cs * y;
+            }
+            m[3] += dx, m[7] += dy;
+            for (int i = 0; i < 12; i++) st32(q.p + kPaneGlobal + 4 * i, u(m[i]));
+        }
+        if (face) {  // the colour of their tunic, lightened (the face stays a face): green, red, blue, purple (coop_pose.cpp's)
+            static constexpr uint32_t kTunic[4] = {0x5AB24A, 0xE52B36, 0x698DB9, 0x9A4F9F};
+            const uint32_t rgb = kTunic[mk.tunic & 3];
+            uint32_t tint = 0;
+            for (int sh = 16; sh >= 0; sh -= 8) tint = tint << 8 | (255 - (255 - (rgb >> sh & 0xFF)) * 3 / 5);
+            for (int i = 0; i < 4; i++) st32(face + 0xA8 + 4 * i, tint << 8 | (face_was[i] & 0xFF));
+        }
+        c->r[3] = pane, c->r[4] = info, f_02877100_orig(c);
+    }
+    for (const Part& q : parts)
+        for (int i = 0; i < 12; i++) st32(q.p + kPaneGlobal + 4 * i, q.m[i]);
+    if (face) for (int i = 0; i < 4; i++) st32(face + 0xA8 + 4 * i, face_was[i]);
+}
 extern "C" void hook_02877100(Cpu* c) {
     using namespace aspect;
     uint32_t pane = c->r[3];
@@ -411,7 +492,15 @@ extern "C" void hook_02877100(Cpu* c) {
         };
         if (!ld32(pane+kPaneParent)) trace(trace,pane,0);
     }
-    if (original()) { f_02877100_orig(c); return; }
+    // (online co-op: the other players' marks on the sea chart, drawn after the game's own Link mark, whatever the aspect;
+    // WWHD_COOP_MAP_MARKS=0 leaves them out)
+    static const bool marks = !getenv("WWHD_COOP_MAP_MARKS") || atoi(getenv("WWHD_COOP_MAP_MARKS"));
+    if (original()) {
+        const uint32_t info = c->r[4];
+        f_02877100_orig(c);
+        if (marks && name_is(pane, "L_LinkPos_00")) coop_marks(c, pane, info);
+        return;
+    }
     uint32_t parent = ld32(pane + kPaneParent);
     if (!parent) {
         // online co-op: a guest sent back to the title keeps the HUD's screens (they live until shutdown): not drawn
@@ -437,7 +526,9 @@ extern "C" void hook_02877100(Cpu* c) {
             if (panes::parked_hud(gx, gy)) return;
         }
     }
+    const uint32_t info = c->r[4];
     f_02877100_orig(c);
+    if (marks && name_is(pane, "L_LinkPos_00")) coop_marks(c, pane, info);
 }
 
 // the projection matrix uploaded during `fn` is tagged: the render thread narrows it (rows x and y

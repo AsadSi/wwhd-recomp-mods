@@ -1150,8 +1150,8 @@ void tab_mods() {
                             hostui::set("mod.coop.character", std::to_string(s.character));
                         });
                     }
-                    note("%s", cs::status());
-                    if (set.voice) note("%s", mods::coop::voice::status());
+                    note("%s", cs::status().c_str());
+                    if (set.voice) note("%s", mods::coop::voice::status().c_str());
                     if (mods::coop::net::role() != mods::coop::net::Role::kOff) {  // a warp beside another player
                         bool first = true;
                         for (int id = 0; id < mods::coop::net::kMaxPlayers; ++id)

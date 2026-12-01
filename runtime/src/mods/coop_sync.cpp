@@ -19,6 +19,8 @@
 #include <memory>
 #include <mutex>
 
+#include "coop_guard.h"
+#include "coop_join_check.h"
 #include "coop_monsters.h"
 #include "coop_pose.h"
 #include "coop_progress.h"
@@ -45,6 +47,8 @@ namespace {
 
 const uint32_t kPlay = GD(0x1046F0B0), kStage = kPlay + 0x5134;
 constexpr uint32_t kPos = 0x314, kRoom = 0x326, kAngleY = 0x32A;
+constexpr uint32_t kCurProc = 0x65F0, kModeFlg = 0x6A70, kModeSwim = 0x40000, kModeInShip = 0x2000;  // daPy_lk_c mCurProc, mModeFlg (ModeFlg_SWIM, ModeFlg_IN_SHIP)
+constexpr float kSeaDySend = 300, kSeaFixMax = 600, kSeaEase = 0.1f;  // (on the sea, below)
 constexpr int32_t kBehind = 60, kReach = 250, kStale = 500;  // (kBehind: a pose every 33 ms, and some to spare for a late one)  // a player with no pose for kStale is loading or away
 constexpr size_t kChunk = 1000;
 
@@ -53,6 +57,11 @@ Settings g_set;
 bool g_set_read = false;
 uint32_t g_set_gen = 1;
 std::string g_status = "Off";
+std::mutex g_status_mu;  // g_status: written on the game thread, read by the menu
+void set_status(std::string s) {
+    std::lock_guard<std::mutex> lk(g_status_mu);
+    g_status = std::move(s);
+}
 
 struct Clock {  // another game's clock: ours less theirs
     int32_t offset = 0;
@@ -71,6 +80,7 @@ struct Remote {
     bool shown = false;
     float at[3] = {};
     int16_t yaw = 0;
+    float sea_w = 0, sea_fix = 0;  // on the sea: how far shown at this game's waves (0..1), and by how much (below)
     uint32_t sounds = 0;  // its sounds played here since the last trace
     uint32_t voice = 0;   // its voice frames played here since the last trace
 };
@@ -79,6 +89,7 @@ std::deque<std::pair<uint32_t, std::string>> g_state[net::kMaxPlayers][kKinds]; 
 struct Area { char stage[8]; int8_t room; uint8_t owner; };
 std::vector<Area> g_owners;  // who runs each place's monsters (owner())
 std::vector<WorldMsg> g_world;
+size_t g_world_from[net::kMaxPlayers];  // g_world's messages from each player (guard::kWorldPerPlayer at most)
 struct Effects { int from; uint32_t at; std::string body; };
 std::vector<Effects> g_effects_in;  // the others' particles, started at their puppets as those are shown (kBehind)
 // Link's sound effects (Anchor's PlayerSfx): JAIZelBasic::seStart(this, id, Vec* pos, u32, s8 reverb, u8, f32 x4), the
@@ -88,6 +99,13 @@ std::vector<Sound> g_sounds_out;
 std::vector<Effects> g_sounds_in;
 
 std::vector<int> g_send_join;    // host: guests the world is still to go to
+// host, by guest: its kArrived taken since its world was last sent (once each: each queues the events and monsters to
+// it); when its world was last sent, and a fall it told of while that was less than kWorldEvery ago (sent then)
+bool g_guest_arrived[net::kMaxPlayers];
+bool g_guest_played[net::kMaxPlayers];  // host, by guest: it has been in the host's world since it joined (a kArrived)
+uint32_t g_world_sent[net::kMaxPlayers];
+bool g_down_later[net::kMaxPlayers];
+constexpr uint32_t kWorldEvery = 5000;
 std::string g_join;              // guest: the host's portable state as it comes
 uint32_t g_join_total = 0;
 uint32_t g_join_arrivals = ~0u;  // guest: ss::portable_arrivals() as the load was asked for (more: arrived; ~0 none asked)
@@ -114,9 +132,22 @@ void to_local(uint32_t hull, const float w[3], float l[3]) {
     l[0] = (float)(dx * cos(t) - dz * sin(t)), l[1] = w[1] - f32(hull + kPos + 4), l[2] = (float)(dx * sin(t) + dz * cos(t));
 }
 
-bool same_place(const Pose& a, const Pose& b) {
+bool same_place(const Pose& a, const Pose& b) {  // (on the sea or not: blended all the same, he swims out of the boat)
     const float d = std::hypot(a.pos[0] - b.pos[0], a.pos[2] - b.pos[2]);
-    return !memcmp(a.stage, b.stage, 8) && a.flags == b.flags && d < 500;
+    return !memcmp(a.stage, b.stage, 8) && (a.flags & ~kOnSea) == (b.flags & ~kOnSea) && d < 500;
+}
+
+// this game's sea surface at x, z: daSea_ChkArea (0246B6A4: the sea is made here, and x, z are inside its 65 x 65 grid
+// of wave heights, 800 a cell, laid around this game's Link) then daSea_calcWave (0246BA0C: the height between the
+// grid's points, as the boat and a swimming Link are put on it); false where there is no sea
+bool sea_at(Cpu* c, float x, float z, float& h) {
+    const auto f1 = c->f[1], f2 = c->f[2];
+    auto args = [&] { c->f[1].ps0 = c->f[1].ps1 = x, c->f[2].ps0 = c->f[2].ps1 = z; };
+    args();
+    bool in = (guest_call(c, GC(0x0246B6A4)) & 0xFF) != 0;
+    if (in) args(), guest_call(c, GC(0x0246BA0C)), h = (float)c->f[1].ps0, in = std::isfinite(h);
+    c->f[1] = f1, c->f[2] = f2;
+    return in;
 }
 
 // the pose shown at their time `rt`
@@ -141,12 +172,13 @@ bool pose_at(const Remote& r, uint32_t rt, Pose& out) {
 }
 
 std::atomic<bool> g_hud_hidden{false};
-uint32_t g_hud_link = 0;  // Link when it was hidden: shown again once there is another (the guest plays again)
+uint32_t g_hud_link = 0;  // Link's process id when it was hidden: shown again once there is another (the guest plays
+                          // again; by id, not address: the next play's Link may take the old one's address)
 bool g_to_title = false;  // asked for at the play scene's next execute (below)
 void back_to_title(const std::string& why) {
     ss::notice(why);
     mods::trace("coop: back to the title: %s", why.c_str());
-    g_to_title = true, g_hud_hidden = true, g_hud_link = ld32(kPlay + 0x5B34);
+    g_to_title = true, g_hud_hidden = true, g_hud_link = ld32(kPlay + 0x5B34) ? ld32(ld32(kPlay + 0x5B34) + 4) : 0;
 }
 
 // doors (Asad's rule: a guest going into a house, cave or dungeon the host isn't in needs the host's permission): the
@@ -158,7 +190,7 @@ struct Door { bool held = false, go = false; char stage[8]; uint32_t r[7]; doubl
 Door g_door;                                // guest
 uint32_t g_door_refused = 0;                // guest: when it was last refused (its exit asks again until it is moved)
 char g_door_refused_stage[8];               //   and where to
-struct Ask { int from; std::string stage; uint32_t at, no; };
+using Ask = DoorAsk;
 std::deque<Ask> g_asks;                     // host: who asks to go where, oldest first
 uint32_t g_asks_made = 0;
 std::string g_ask_text;                     // host: the panel's question (g_mu)
@@ -183,6 +215,8 @@ struct Cut { std::string name; char stage[8]; int8_t room; uint32_t since = 0; b
 Cut g_cut;            // guest: the host's, to start here
 std::string g_cut_on;  // guest: the host's playing here
 std::atomic<int> g_go_to{-1};  // the menu's "Go to": the player to be taken beside
+std::mutex g_marks_mu;
+std::vector<MapMark> g_marks;  // the other players at sea, as this step shows them (map_marks)
 uint32_t g_cut_over = 0;  // guest: when the host's was over (0: not yet)
 // a room of the stage is loaded here (its status, 0x1047E8E8 + 0x22C a room, bit 0: as door10's openProc waits for)
 bool room_loaded(int room) { return room >= 0 && room < 64 && (ld8(GD(0x1047E8E8) + 0x22C * (uint32_t)room) & 1); }
@@ -281,11 +315,23 @@ struct Handler : net::Handler {
             break;
         default: break;
         }
-        if (type == net::kEffect) return g_effects_in.push_back({from, net::now_ms(), std::string((const char*)d, n)});
+        // (the host) a guest's save data changes only once it plays in the host's world
+        if ((type == net::kProgress || type == net::kRupees || type == net::kDoorMove) && host() &&
+            (from <= 0 || from >= net::kMaxPlayers || !g_guest_played[from]))
+            return;
+        // a player's particles and sounds: at most guard::kFxPerPlayer messages waiting, each of guard::kFxRecords
+        const auto waiting = [from](const std::vector<Effects>& q) { return (size_t)std::count_if(q.begin(), q.end(), [from](const Effects& e) { return e.from == from; }); };
+        if (type == net::kEffect) {
+            if (waiting(g_effects_in) >= guard::kFxPerPlayer) return;
+            return g_effects_in.push_back({from, net::now_ms(), std::string((const char*)d, guard::records_kept(n, sizeof(Effect)))});
+        }
         if (type == net::kProgress) return progress::received(d, n);
         if (type == net::kDoorMove) return progress::door_moved(d, n);
         if (type == net::kRupees) return progress::rupees_received(d, n);
-        if (type == net::kSound) return g_sounds_in.push_back({from, net::now_ms(), std::string((const char*)d, n)});
+        if (type == net::kSound) {
+            if (waiting(g_sounds_in) >= guard::kFxPerPlayer) return;
+            return g_sounds_in.push_back({from, net::now_ms(), std::string((const char*)d, guard::records_kept(n, sizeof(Sound)))});
+        }
         if (type == net::kOwner) {  // (a guest) the host's table of who runs each place
             g_owners.clear();
             for (size_t o = 0; o + 10 <= n; o += 10) {
@@ -306,10 +352,13 @@ struct Handler : net::Handler {
             memcpy(g_cut.stage, d, 8);
             return;
         }
-        if (type == net::kDoorAsk && n >= 8 && host()) {  // (once each, a few at most)
+        if (type == net::kDoorAsk && n >= 8 && host()) {  // (one each, its newest, into a stage the game has: door_ask_take)
             const std::string st((const char*)d, 8);
-            if (g_asks.size() < 8 && std::none_of(g_asks.begin(), g_asks.end(), [&](const Ask& a) { return a.from == from && a.stage == st; }))
-                g_asks.push_back({from, st, net::now_ms(), ++g_asks_made});
+            if (from <= 0 || from >= net::kMaxPlayers || !guard::stage_known(st.data())) return;
+            if (!door_ask_take(g_asks, from, st, net::now_ms(), g_asks_made)) {
+                net::send(from, net::kDoorAnswer, st + (char)0);  // (too soon after its last change: turned back now)
+                mods::trace("coop: player %d not let into %.8s (asked again too soon)", from, st.c_str());
+            }
             return;
         }
         if (type == net::kDoorAnswer && n >= 9 && g_door.held && !memcmp(d, g_door.stage, 8)) {
@@ -317,12 +366,26 @@ struct Handler : net::Handler {
             else g_door.since = net::now_ms() - kDoorWait;  // (refused: back beside the host at the next step)
             return;
         }
-        if (type == net::kDown) {  // (host) a guest fell: its world again, beside the host
-            if (net::role() == net::Role::kHost && std::find(g_send_join.begin(), g_send_join.end(), from) == g_send_join.end())
+        if (type == net::kDown) {  // (host) a guest fell: its world again, beside the host (at most every kWorldEvery: later)
+            if (net::role() != net::Role::kHost || from <= 0 || from >= net::kMaxPlayers) return;
+            if (g_world_sent[from] && net::now_ms() - g_world_sent[from] < kWorldEvery) return void(g_down_later[from] = true);
+            if (std::find(g_send_join.begin(), g_send_join.end(), from) == g_send_join.end())
                 g_send_join.push_back(from), mods::trace("coop: player %d fell: brought back here", from);
             return;
         }
-        if (type != net::kJoinState) {
+        if (type == net::kArrived && net::role() == net::Role::kHost) {  // (once each time its world was sent)
+            if (from <= 0 || from >= net::kMaxPlayers || g_guest_arrived[from]) return;
+            g_guest_arrived[from] = g_guest_played[from] = true;
+        }
+        if (type != net::kJoinState) {  // (extras' coop_world takes them; not before this game is in the host's world)
+            switch (type) {
+            case net::kFired: case net::kHit: case net::kSpawn: case net::kKill: case net::kSeaEvent: case net::kArrived:
+            case net::kBoatShot: case net::kDamage: case net::kPlayerHit: case net::kBombed: case net::kMonHit: case net::kMonGone:
+                break;
+            default: return;  // (no one takes it)
+            }
+            if (!arrived() || from < 0 || from >= net::kMaxPlayers || g_world_from[from] >= guard::kWorldPerPlayer) return;
+            g_world_from[from]++;
             g_world.push_back({from, type, std::string((const char*)d, n)});
             return;
         }
@@ -335,7 +398,7 @@ struct Handler : net::Handler {
         if (g_join.size() < g_join_total) return;
         auto s = std::make_shared<pstate::State>();
         std::string why;
-        if (!pstate::read(g_join, *s, why)) {
+        if (!pstate::read(g_join, *s, why) || !guard::join_ok(*s, why)) {
             mods::trace("coop: the host's world does not load: %s", why.c_str());
             ss::notice("Can't load the host's world (" + why + ")");
             return;
@@ -366,7 +429,7 @@ struct Handler : net::Handler {
                 r.gaps++, r.gap_sum += gap, r.gap_max = std::max(r.gap_max, gap), r.heard = now;
             else r.heard = now;
             r.size = n;
-            if (!r.poses.empty() && (int32_t)(ms - r.poses.back().first) <= 0) return;  // (out of order: dropped)
+            if (!guard::snapshot_in_order(r.poses, ms)) return;  // (out of order: dropped; far off: a restart)
             // that player came into this game's stage or left it: told by name
             const std::string mine = stage_now(), now_at(p.stage, strnlen(p.stage, 8));
             if (const std::string was = r.poses.empty() ? now_at : std::string(r.poses.back().second.stage, strnlen(r.poses.back().second.stage, 8));
@@ -375,20 +438,23 @@ struct Handler : net::Handler {
                 else if (was == mine) ss::notice(net::name(from) + (now_at == "sea" ? " went out to sea" : " went inside"));
             }
             r.poses.emplace_back(ms, std::move(p));
-            while (r.poses.size() > 2 && (int32_t)(ms - r.poses.front().first) > 1000) r.poses.pop_front();
+            guard::snapshot_trim(r.poses, ms);
         } else if (kind < kKinds) {
             auto& q = g_state[from][kind];
-            if (!q.empty() && (int32_t)(ms - q.back().first) <= 0) return;
+            if (!guard::snapshot_in_order(q, ms)) return;
             q.emplace_back(ms, std::string((const char*)d, n));
-            while (q.size() > 2 && (int32_t)(ms - q.front().first) > 1000) q.pop_front();
+            guard::snapshot_trim(q, ms);
         }
     }
     void joined(int id) override {
         ss::notice(net::name(id) + " joined (" + kTunics[net::tunic(id)] + ")");
-        if (net::role() == net::Role::kHost) g_send_join.push_back(id);
+        g_guest_arrived[id] = g_guest_played[id] = false, g_world_sent[id] = 0, g_down_later[id] = false;
+        if (net::role() == net::Role::kHost && std::find(g_send_join.begin(), g_send_join.end(), id) == g_send_join.end())
+            g_send_join.push_back(id);
     }
     void left(int id, const char* why) override {
         g_remote[id] = Remote{};
+        g_guest_arrived[id] = g_guest_played[id] = false, g_world_sent[id] = 0, g_down_later[id] = false;
         show(id < net::my_id() ? id : std::max(0, id - 1), nullptr, nullptr, 0);
         if (id != 0 || net::role() != net::Role::kOff) return ss::notice(net::name(id) + " left");
         g_failed = g_gen;  // (not joined again until the toggle or the settings change)
@@ -437,7 +503,10 @@ void set_settings(const Settings& s) {
     g_set = s;
 }
 
-const char* status() { return g_status.c_str(); }
+std::string status() {
+    std::lock_guard<std::mutex> lk(g_status_mu);
+    return g_status;
+}
 bool host() { return net::role() == net::Role::kHost; }
 bool guest() { return net::role() == net::Role::kGuest && net::my_id() != 0; }
 
@@ -498,9 +567,22 @@ bool take_deck_drop(float local[3]) {
     return true;
 }
 
-std::vector<WorldMsg> take_world() { return std::move(g_world); }
+std::vector<WorldMsg> take_world() {
+    std::fill(std::begin(g_world_from), std::end(g_world_from), 0);
+    return std::move(g_world);
+}
 
 bool host_state(Kind k, std::string& a, std::string& b, float& t) { return state_of(0, k, a, b, t); }
+
+bool host_in(const char* stage) {
+    const auto& q = g_remote[0].poses;
+    return !q.empty() && !strncmp(q.back().second.stage, stage, 8);
+}
+
+int32_t host_state_age(Kind k) {
+    if (k >= kKinds || g_state[0][k].empty()) return INT32_MAX;
+    return (int32_t)(g_remote[0].clock.shown(net::now_ms()) - g_state[0][k].back().first);
+}
 
 int owner(const char stage[8], int room) {
     for (const Area& a : g_owners) if (!memcmp(a.stage, stage, 8) && a.room == room) return a.owner;
@@ -563,11 +645,11 @@ void poll(Cpu* c, bool on) {
         std::string why;
         if (!net::start(s.role ? net::Role::kGuest : net::Role::kHost, s.addr, s.port, s.name, s.tunic, why)) {
             failed = want_gen;
-            g_status = "Not started: " + why;
+            set_status("Not started: " + why);
             ss::notice("Online co-op: " + why);
         }
     }
-    if (!on && net::role() == net::Role::kOff && g_status.rfind("Not started", 0) != 0) g_status = "Off";
+    if (!on && net::role() == net::Role::kOff && status().rfind("Not started", 0) != 0) set_status("Off");
     if (net::role() == net::Role::kOff) {
         progress::stop();
         g_asks.clear(), g_cut = Cut{}, g_cut_on.clear();
@@ -583,17 +665,26 @@ void poll(Cpu* c, bool on) {
         ss::notice(std::string(kTunics[s.tunic]) + " was taken, you're " + kTunics[net::tunic(net::my_id())]);
     if (guest()) g_was_guest = true;
     if (net::role() != net::Role::kOff)
-        g_status = std::string(net::status()) + (guest() && g_join_total && g_join.size() < g_join_total ? ", loading the host's world" : "");
-    else if (!g_back.empty() || failed != want_gen) g_status = net::status();
+        set_status(net::status() + (guest() && g_join_total && g_join.size() < g_join_total ? ", loading the host's world" : ""));
+    else if (!g_back.empty() || failed != want_gen) set_status(net::status());
 }
 
 bool hud_hidden() { return g_hud_hidden.load(std::memory_order_relaxed); }
 
 void go_to(int id) { g_go_to = id; }
 
+std::vector<MapMark> map_marks() {
+    std::lock_guard<std::mutex> l(g_marks_mu);
+    return g_marks;
+}
+
 void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
-    if (link != g_hud_link) g_hud_hidden = false;  // (playing again)
-    if (net::role() == net::Role::kOff) return;
+    if (link && ld32(link + 4) != g_hud_link) g_hud_hidden = false;  // (playing again)
+    if (net::role() == net::Role::kOff) {
+        std::lock_guard<std::mutex> l(g_marks_mu);
+        g_marks.clear();  // (no one left on the chart once the session is over)
+        return;
+    }
     // this game's pose out (on Tetra's ship's deck, or the craft's: in its frame)
     Pose me;
     const float at[3] = {f32(link + kPos), f32(link + kPos + 4), f32(link + kPos + 8)};
@@ -602,6 +693,24 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
         if (on_deck) {
             to_local(hull, me.pos, me.pos);
             me.yaw = (int16_t)(me.yaw - (int16_t)ld16(hull + kAngleY)), me.flags |= 1;
+        }
+        // on the sea's surface: riding the boat (daPy_lk_c procedures SHIP_READY..SHIP_RESTART but SHIP_GET_OFF, as
+        // extras.cpp's riding; its models go with his pose), or using an item in it, the Wind Waker among them
+        // (procTact_init -> initShipRideUseItem 023E2E18 sets ModeFlg_IN_SHIP; without it a player conducting in his
+        // boat was shown at his own game's height, above the others' waves), or swimming (mModeFlg ModeFlg_SWIM), where
+        // this game's sea is: his height above its waves goes with the pose (kOnSea), for the others to show him on
+        // theirs. Within 300 of the waves only (a pond or a pool up on an island is no sea); the craft in tow and
+        // Tetra's ship's deck are already in her frame, which floats on each game's own sea
+        const uint32_t proc = ld32(link + kCurProc);
+        const bool riding = (proc >= 0x86 && proc <= 0x91 && proc != 0x90) || (ld32(link + kModeFlg) & kModeInShip),
+                   swimming = ld32(link + kModeFlg) & kModeSwim;
+        static bool was_on_sea = false;
+        if (float h; !on_deck && (riding || swimming) && sea_at(c, me.pos[0], me.pos[2], h) && std::fabs(me.pos[1] - h) < kSeaDySend)
+            me.flags |= kOnSea, me.sea_dy = me.pos[1] - h;
+        if (bool on_sea = me.flags & kOnSea; on_sea != was_on_sea) {
+            was_on_sea = on_sea;
+            if (on_sea) mods::trace("coop: own pose on the sea (%s): %.0f above this game's waves", riding ? "riding" : "swimming", me.sea_dy);
+            else mods::trace("coop: own pose off the sea");
         }
         std::string b;
         pack(me, b);
@@ -706,11 +815,48 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
     // frame, not taken to
     // (test aid: the probe's knob "goto", a player's number + 1, as the menu's button)
     if (static const uint32_t knob = probe::knob("goto"); ld32(knob)) g_go_to = (int)ld32(knob) - 1, st32(knob, 0);
+    // test aids for tools/coop-smoke.sh, each a probe knob its file sets ("poke <knob> 1"), so the game's own code runs:
+    //   door: WWHD_TEST_DOOR=<stage>:<room>:<point> asked for as a door asks (dComIfGp_setNextStage), so a guest's goes
+    //         through the host's ask
+    //   fall: this Link's health to nothing, as a fall leaves it
+    //   event: WWHD_TEST_EVENT=<name>, that event of the stage's list started on Link (fopAcM_orderOtherEvent2), as a
+    //          cutscene of the place starts
+    if (static const uint32_t knob = probe::knob("door"); ld32(knob)) {
+        st32(knob, 0);
+        char name[9] = {};
+        int room = 0, point = 0;
+        std::string spec = getenv("WWHD_TEST_DOOR") ? getenv("WWHD_TEST_DOOR") : "";
+        std::replace(spec.begin(), spec.end(), ':', ' ');
+        if (sscanf(spec.c_str(), "%8s %d %d", name, &room, &point) >= 1) {
+            static const uint32_t at = mem::host_alloc(16);
+            for (int i = 0; i < 9; i++) st8(at + i, (uint8_t)name[i]);
+            const double keep = c->f[1].ps0;
+            c->f[1].ps0 = 0;
+            guest_call(c, GC(0x0252012C), {at, (uint32_t)point, (uint32_t)room, 0xFFFFFFFFu, 0, 1, 0});
+            c->f[1].ps0 = keep;
+            mods::trace("coop: (test) a door to %s room %d point %d", name, room, point);
+        }
+    }
+    if (static const uint32_t knob = probe::knob("fall"); ld32(knob)) {
+        st32(knob, 0);
+        st16(ld32(GD(0x101F84DC)) + 0x20 + 2, 0);
+        mods::trace("coop: (test) this Link's health gone");
+    }
+    if (static const uint32_t knob = probe::knob("event"); ld32(knob) && getenv("WWHD_TEST_EVENT")) {
+        st32(knob, 0);
+        static const uint32_t at = mem::host_alloc(40);
+        const std::string ev = std::string(getenv("WWHD_TEST_EVENT")).substr(0, 39);
+        for (size_t i = 0; i <= ev.size(); i++) st8(at + (uint32_t)i, i < ev.size() ? (uint8_t)ev[i] : 0);
+        guest_call(c, GC(0x025D77DC), {link, at, 1, 0xFFFF});
+        mods::trace("coop: (test) event %s asked for", ev.c_str());
+    }
     if (const int id = g_go_to.exchange(-1); id >= 0 && id < net::kMaxPlayers && id != net::my_id()) {
         const Remote& r = g_remote[id];
         std::string why;
         if (!net::connected(id) || r.poses.empty()) why = "not playing yet";
         else if (r.poses.back().second.flags & 1) why = "on a ship's deck";
+        else if (const Pose& q = r.poses.back().second; !guard::stage_known(q.stage) || !guard::room_ok(q.room) || !guard::place_ok(q.pos))
+            why = "not in a place this game knows";  // (a stage or room the game lacks would crash or hang its loader)
         else {
             const Pose& p = r.poses.back().second;
             const double t = p.yaw * M_PI / 32768;
@@ -792,25 +938,35 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
     }
     // falling (Asad's rule: a guest comes back beside the host; the host falling is a Game Over for everyone): a guest's
     // Link with no health for 45 steps (a fairy in a bottle revives sooner) tells the host, which sends its world again;
-    // the host's own fall: once it plays again (a new Link after the Game Over), every guest is brought to it
+    // the host's own fall: once it plays again (a new Link after the Game Over, by its process id), every guest is brought to it
     {
         const uint16_t life = ld16(ld32(GD(0x101F84DC)) + 0x20 + 2);  // dSv_player_status_a_c::mLife (quarter hearts)
-        static uint32_t down_steps = 0, down_link = 0;
+        // (the fallen Link by its process id, base_process_class +4, not its address: the Link made after the Game Over's
+        // restart of the same stage takes the old one's address, as savestate.cpp's watch_arrival found)
+        static uint32_t down_steps = 0, down_id = 0;
+        static bool down = false;
+        const uint32_t link_id = ld32(link + 4);
         down_steps = life ? 0 : down_steps + 1;
         if (guest() && arrived() && down_steps == 45) {
             net::send(0, net::kDown, std::string());
             ss::notice("You fell: back beside " + net::name(0));
         }
-        if (host() && down_steps == 45) down_link = link;
-        if (host() && down_link && link != down_link && life) {
-            down_link = 0;
+        if (host() && down_steps == 45) down = true, down_id = link_id;
+        if (host() && down && link_id != down_id && life) {
+            down = false;
             for (int id = 1; id < net::kMaxPlayers; id++)
                 if (net::connected(id) && std::find(g_send_join.begin(), g_send_join.end(), id) == g_send_join.end())
                     g_send_join.push_back(id);
             mods::trace("coop: the host plays again after falling: every guest brought here");
         }
     }
-    // the host: its world to each guest that has just joined (once Link is free to have it taken)
+    // the host: its world to each guest that has just joined (once Link is free to have it taken); a fall told of too soon
+    // after the last, now
+    for (int id = 1; id < net::kMaxPlayers; id++)
+        if (g_down_later[id] && net::now_ms() - g_world_sent[id] >= kWorldEvery) {
+            g_down_later[id] = false;
+            if (net::connected(id) && std::find(g_send_join.begin(), g_send_join.end(), id) == g_send_join.end()) g_send_join.push_back(id);
+        }
     for (size_t i = 0; i < g_send_join.size();) {
         std::string text, why;
         if (!ss::capture_portable_text(c, text, why)) {
@@ -825,6 +981,8 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
             net::send(g_send_join[i], net::kJoinState, b);
         }
         mods::trace("coop: the world sent to player %d (%u bytes)", g_send_join[i], total);
+        if (const int id = g_send_join[i]; id > 0 && id < net::kMaxPlayers)
+            g_world_sent[id] = net::now_ms() | 1, g_guest_arrived[id] = false;  // (it arrives again: once more)
         g_send_join.erase(g_send_join.begin() + i);
     }
     if (static uint32_t traced = 0; now_ms_since(traced) >= 5000) {  // how the link goes (the trace)
@@ -833,6 +991,8 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
             if (Remote& r = g_remote[id]; id != net::my_id() && r.gaps) {
                 mods::trace("coop: player %d: ping %d ms, a pose every %u ms (longest gap %u), %zu bytes, shown %d ms behind, %u sounds, %u voice frames", id,
                             net::ping_ms(id), r.gap_sum / r.gaps, r.gap_max, r.size, kBehind, r.sounds, r.voice);
+                if (r.shown && r.sea_w > 0)
+                    mods::trace("coop: player %d rides this game's waves: shown at y %.0f, %+.0f from their own height (%.0f%%)", id, r.at[1], r.sea_fix, 100 * r.sea_w);
                 r.gaps = r.gap_sum = r.gap_max = r.sounds = r.voice = 0;
             }
     }
@@ -850,13 +1010,44 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
                   ((p.flags & 1) ? hull != 0 : p.room == room);
         if (!r.shown) {
             if (was) show(slot, nullptr, nullptr, 0);  // (only the ones it showed: the ghost test aid has slot 0 to itself)
+            r.sea_w = 0;
             continue;
         }
         int16_t yaw = p.yaw;
-        if (p.flags & 1) to_world(hull, p.pos, r.at), yaw = (int16_t)(yaw + (int16_t)ld16(hull + kAngleY));
+        if (p.flags & 1) to_world(hull, p.pos, r.at), yaw = (int16_t)(yaw + (int16_t)ld16(hull + kAngleY)), r.sea_w = 0;
         else memcpy(r.at, p.pos, 12);
+        // on the sea (kOnSea: sailing, swimming): each game runs its own sea, so at his own height he would float over
+        // this game's waves or sink in them ("people fly"). Shown at this game's sea surface there (daSea_calcWave) plus
+        // his height above his own waves; his boat's models go with his place, so the boat and Link in it move together.
+        // Eased in and out over 10 steps (getting in the boat, climbing out of the water), not where this game has no sea
+        // there, nor by more than 600 (something else is wrong: his own height kept)
+        if (!(p.flags & 1)) {
+            float h = 0;
+            const bool want = (p.flags & kOnSea) && sea_at(c, p.pos[0], p.pos[2], h) && std::fabs(h + p.sea_dy - p.pos[1]) < kSeaFixMax;
+            if (want) r.sea_fix = h + p.sea_dy - p.pos[1];
+            const bool was_on = r.sea_w > 0;
+            r.sea_w = want ? std::min(1.f, r.sea_w + kSeaEase) : std::max(0.f, r.sea_w - kSeaEase);
+            if (want && !was_on) mods::trace("coop: player %d on the sea: shown at this game's waves (%+.0f from their height)", id, r.sea_fix);
+            else if (!want && was_on && r.sea_w == 0) mods::trace("coop: player %d off the sea: at their own height", id);
+            r.at[1] += r.sea_w * r.sea_fix;
+        }
         r.yaw = yaw;
         show(slot, &p, r.at, yaw, net::tunic(id));
+    }
+    // the ones at sea, for the sea chart: where they are drawn here (on Tetra's deck too), else their pose's place
+    {
+        std::vector<MapMark> marks;
+        for (int id = 0; id < net::kMaxPlayers; id++)
+            if (const Remote& r = g_remote[id]; id != net::my_id() && net::connected(id) && !r.poses.empty()) {
+                const Pose& p = r.poses.back().second;
+                if (strncmp(p.stage, "sea", 8) || ((p.flags & 1) && !r.shown)) continue;
+                MapMark m = r.shown ? MapMark{r.at[0], r.at[2], r.yaw, net::tunic(id)} : MapMark{p.pos[0], p.pos[2], p.yaw, net::tunic(id)};
+                // (the chart is 7 by 7 squares of 100000 around the middle: past its edge, at its edge)
+                m.x = std::clamp(m.x, -350000.f, 350000.f), m.z = std::clamp(m.z, -350000.f, 350000.f);
+                marks.push_back(m);
+            }
+        std::lock_guard<std::mutex> l(g_marks_mu);
+        g_marks = std::move(marks);
     }
     // their sounds, at their puppets as those are shown (each player's place kept for the sound engine, which keeps reading
     // it while the sound plays)
@@ -868,6 +1059,7 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
             for (size_t o = 0; o + sizeof(Sound) <= e.body.size(); o += sizeof(Sound)) {
                 Sound sd;
                 memcpy(&sd, e.body.data() + o, sizeof sd);
+                if (!guard::sound_ok(sd.f, sd.off)) continue;  // (NaN or far off: not into the game's sound call)
                 const uint32_t pos = sound_at + 16 * e.from;
                 for (int k = 0; k < 3; k++) st32(pos + 4 * k, std::bit_cast<uint32_t>(g_remote[e.from].at[k] + sd.off[k]));
                 double keep[4];

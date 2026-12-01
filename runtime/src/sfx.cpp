@@ -93,6 +93,7 @@ bool playing(uint32_t h) {
 }
 
 void stream(int key, const int16_t* pcm, int n, int rate, float x, float y, float z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;  // (its gains would be NaN: noise)
     std::lock_guard<std::mutex> lk(g_mu);
     Stream& st = g_streams[key];
     st.rate = rate, st.x = x, st.y = y, st.z = z;

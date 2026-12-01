@@ -450,9 +450,9 @@ void install_menu(NSWindow* tv) {
     add(g, @"    Also Save the GamePad Screen", @selector(toggleScreenshotGamePad:), @"").toolTip =
         @"A second file, ..._GamePad.png, while the GamePad picture is shown (its window or the overlay)";
     add(g, @"    Open Screenshots Folder", @selector(openScreenshots:), @"");
-    add(g, @"Capture frame for debugging (P)", @selector(capture:), @"P").toolTip =
-        render::active() == render::Api::Vulkan ? @"Shortcut in game: P. Vulkan: the TV, GamePad and window pictures (the draw log is Metal only)"
-                                                 : @"Shortcut in game: P";
+    add(g, @"Capture frame for debugging (Shift+P)", @selector(capture:), @"Shift+P").toolTip =
+        render::active() == render::Api::Vulkan ? @"Shortcut in game: Shift+P. Vulkan: the TV, GamePad and window pictures (the draw log is Metal only)"
+                                                 : @"Shortcut in game: Shift+P (the game pauses while it writes the capture, about 100 MB)";
     add(g, @"Record 3 s of sound activity (9)", @selector(recordSound:), @"9");
     gfxItem.submenu = g;
 
@@ -592,7 +592,10 @@ bool menu_hotkey(uint16_t code) {
     case kVK_ANSI_7: interp::set_mode(interp::mode() == 2 ? 0 : 2); break;
     case kVK_ANSI_8: if (render::feature_available(render::kFeatureFXAA)) render::set_fxaa(!render::fxaa()); break;
     case kVK_ANSI_R: cycle_res(); break;
-    case kVK_ANSI_P: case kVK_F12: render::request_capture(); return true;
+    case kVK_ANSI_P: case kVK_F12:  // (with Shift: a capture stalls the game while it writes ~100 MB, too much for a stray key)
+        if (!([NSEvent modifierFlags] & NSEventModifierFlagShift)) return false;
+        render::request_capture();
+        return true;
     case kVK_F1: case kVK_F2: case kVK_F3: case kVK_F4: case kVK_F5: {
         int slot = code == kVK_F1 ? 1 : code == kVK_F2 ? 2 : code == kVK_F3 ? 3 : code == kVK_F4 ? 4 : 5;
         if ([NSEvent modifierFlags] & NSEventModifierFlagShift) ss::request_save(slot);

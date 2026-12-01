@@ -563,6 +563,27 @@ target_include_directories(crash_redact_test PRIVATE runtime/src)
 target_compile_options(crash_redact_test PRIVATE -UNDEBUG)
 add_test(NAME crash_redact COMMAND crash_redact_test)
 
+# Online co-op without the game: the link layer, a pose's bytes, and a randomized run over what a peer can send.
+set(COOP_TEST_SOURCES runtime/src/mods/coop_net.cpp runtime/src/mods/coop_pose_wire.cpp runtime/src/portable_state.cpp runtime/tools/coop_test_stubs.cpp)
+foreach(COOP_TEST coop_net coop_pose coop_fuzz coop_progress coop_guard)
+  add_executable(${COOP_TEST}_test runtime/tools/${COOP_TEST}_test.cpp ${COOP_TEST_SOURCES})
+  target_include_directories(${COOP_TEST}_test PRIVATE runtime/src runtime/tools)
+  target_compile_options(${COOP_TEST}_test PRIVATE -UNDEBUG)
+  if(WIN32)
+    target_link_libraries(${COOP_TEST}_test PRIVATE ws2_32)
+  endif()
+  add_test(NAME ${COOP_TEST} COMMAND ${COOP_TEST}_test)
+endforeach()
+# -DWWHD_FUZZ=ON (clang): coop_fuzz as a libFuzzer target, e.g. ./coop_fuzz -max_total_time=600
+option(WWHD_FUZZ "Build the co-op libFuzzer target (clang)" OFF)
+if(WWHD_FUZZ)
+  add_executable(coop_fuzz runtime/tools/coop_fuzz_test.cpp ${COOP_TEST_SOURCES})
+  target_include_directories(coop_fuzz PRIVATE runtime/src runtime/tools)
+  target_compile_definitions(coop_fuzz PRIVATE WWHD_LIBFUZZER)
+  target_compile_options(coop_fuzz PRIVATE -UNDEBUG -fsanitize=fuzzer,address,undefined)
+  target_link_options(coop_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
+endif()
+
 # Cheats must preserve sword ownership: it controls Medli/Makar story placement (#85).
 add_executable(cheats_test runtime/tools/cheats_test.cpp runtime/src/mods/cheats.cpp runtime/src/guest_addr_identity.c)
 target_include_directories(cheats_test PRIVATE runtime/src runtime/include)
@@ -587,6 +608,9 @@ target_link_libraries(guest_hooks_test PRIVATE ${CMAKE_DL_LIBS})
 add_test(NAME guest_hooks COMMAND guest_hooks_test)
 if(Python3_Interpreter_FOUND)
   add_test(NAME release_sdk_package COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/release/test_sdk_package.py")
+endif()
+if(UNIX AND Python3_Interpreter_FOUND)  # tools/try.sh's MORE: NAME=value words split as the shell would
+  add_test(NAME try_more_split COMMAND bash "${CMAKE_SOURCE_DIR}/tools/try_test.sh")
 endif()
 
 add_executable(process_test runtime/tools/process_test.cpp)

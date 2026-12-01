@@ -5,12 +5,15 @@ Third-party material in the mods added on this branch
   The MIT notice applies to that file.
 - runtime/src/stage_names.h is generated from the stage names of wwrando (https://github.com/LagoLunatic/wwrando),
   MIT licence, Copyright (c) 2018 LagoLunatic. The MIT notice applies to that file.
+- tools/chaos/ (relay.py, impair.py, chaos.py, profiles.json) is copied from coop-anything
+  (https://github.com/cranebeaker/coop-anything), MIT licence, Copyright (c) 2026 cranebeaker and contributors.
+  Its MIT licence is in tools/chaos/LICENSE and applies to those files.
 
 Everything else is under the licence in LICENSE (MPL-2.0), as in the original project.
 No game data, dump, key or recorded game audio is part of this repository; the tools that need
 them read your own copy of the game at run time.
 
-The MIT notices for those two files, as they appear in the upstream projects:
+The MIT notices for the two generated files, as they appear in the upstream projects:
 
   TWWHD Randomizer: Copyright (c) 2024 SuperDude88
   wwrando:          Copyright (c) 2018 LagoLunatic

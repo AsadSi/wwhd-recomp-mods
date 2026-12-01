@@ -109,6 +109,7 @@ void bombed(Cpu* c, uint32_t link, const uint8_t* d, size_t n) {
     if (n < 21 || memcmp(d, mem::ptr(kStage), 8) || (int8_t)d[8] != (int8_t)ld8(link + kRoom)) return;  // (not here)
     float pos[3];
     memcpy(pos, d + 9, 12);
+    if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return;  // (from another player: checked)
     spawn(c, link, kBomb, 0x80000000, pos);
     mods::trace("coop: another player's bomb went off here");
 }

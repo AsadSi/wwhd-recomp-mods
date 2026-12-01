@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <type_traits>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -34,6 +35,7 @@
 
 #include "guest_addr.h"
 #include "mods.h"
+#include "coop_guard.h"
 #include "coop_items.h"
 #include "coop_monsters.h"
 #include "coop_pose.h"
@@ -698,10 +700,11 @@ const std::vector<Mod>& catalogue() {
          "and a blue potion. Hold out too long and he snatches the boat, Link and all, and drops him somewhere on the Great "
          "Sea: in the open water, or on an island's shore.", {}, true},
         {"coop", "Online co-op", "Online",
-         "Play with friends: one hosts their game, the others join it over the internet (Tailscale) or the local network "
-         "and play in the host's world, drawn as Link: on Tetra's ship together, the same sea events and monsters. A guest's "
-         "own Quest Logs are never saved to; when the host leaves, the guest goes back to the title screen. Both need the "
-         "same build of the game. Work in progress (docs/online-coop.md).", {"Host", "Join"}},
+         "Play with up to three friends: one hosts their Quest Log, the others join it over Tailscale (or another VPN) or "
+         "the local network and play in the host's world, each as Link in their own tunic or as Tetra, Medli or Zelda. "
+         "The story, chests, items, rupees, sea events and monsters are shared, and voice chat is there if you switch it "
+         "on. A guest's own Quest Logs are never saved to; when the host leaves, the guest goes back to the title screen. "
+         "Everyone needs the same build. No login or encryption: play over a VPN (docs/online-coop.md).", {"Host", "Join"}},
         {"tp-darknuts", "Twilight Princess Darknuts", "Gameplay",
          "Every Darknut is Twilight Princess's: its armour and two swords, its moves (the cut, the overhead slam, the "
          "shield bash), a piece of armour flying off each time you hurt it, and once its armour is gone the leap back, "
@@ -1396,13 +1399,30 @@ struct Bytes {  // a message's fields, in order
     std::string b;
     template <class T> Bytes& put(T v) { b.append((const char*)&v, sizeof v); return *this; }
 };
+// a message or snapshot from another player, read in order; bad once a field was missing or a float not finite (NaN, Inf:
+// the reader then gives 0 and the caller drops what it read)
 struct Reader {
     const std::string& b;
     size_t o = 0;
-    template <class T> T get() { T v{}; if (o + sizeof v <= b.size()) memcpy(&v, b.data() + o, sizeof v); o += sizeof v; return v; }
+    bool bad = false;
+    template <class T> T get() {
+        T v{};
+        if (o + sizeof v <= b.size()) memcpy(&v, b.data() + o, sizeof v);
+        else bad = true;
+        o += sizeof v;
+        if constexpr (std::is_floating_point_v<T>)
+            if (!std::isfinite(v)) v = 0, bad = true;
+        return v;
+    }
 };
 bool coop_shared(const Monster& m) {  // not the ships and their parts, which each game makes for itself
     return m.proc != 0x3D && m.proc != kPirates.proc && m.proc != 0x1BF && m.proc != kRaftCraft.m.proc && m.proc != kBeedleCraft.m.proc;
+}
+// a monster the host's mods can make (the spawners' and the sea's Monster constants above and below): the only processes
+// a guest makes from a kSpawn (any other, or an out-of-range process number, would index the game's profile list)
+bool coop_spawnable(const Monster& m) {
+    static constexpr int16_t kProcs[] = {0xE0, 0xBE, 0xD4, 0xE4, 0xD1, 0xB5, 0xB3, 0xB2, 0xF1, 0xBD, 0xBF, 0xE5, 0xD9, 0xEE, 0x1BB, 0x11B, 0xE1};
+    return coop_shared(m) && (m.subtype == -1 || m.subtype == 0) && std::find(std::begin(kProcs), std::end(kProcs), m.proc) != std::end(kProcs);
 }
 void coop_spawn_msg(int to, const Shared& s, float x, float y, float z, int16_t yaw) {
     const Monster& m = s.m;
@@ -1494,9 +1514,13 @@ struct CoopStandIn {
 void coop_set_mode(Cpu* c, uint32_t a, const CoopKind& k, uint32_t mode, uint16_t mode2) {
     static const uint32_t kGyorgInit[] = {GC(0x02167258), GC(0x021695C0), GC(0x02169B68), GC(0x02169B48), GC(0x02169EE8),
                                           GC(0x0216A674), GC(0x02169AA8), GC(0x0216810C), GC(0x02167FE0), GC(0x02167F30)};
+    // (only a mode the type has: daOship's and daDaiocta's modeProc index their tables with it unchecked (Big Octo's
+    // check is signed), and an indirect call through what is past the end. daOship's callers pass 0..8, Big Octo's
+    // modeProc takes 0..6, Gyorg has kGyorgInit's 10)
+    if ((k.proc == 0xE4 && mode >= 10) || (k.proc == 0xE1 && mode >= 7) || (k.proc == 0xB3 && mode >= 9)) return;
     const uint32_t now = k.mode_s16 ? ld16(a + k.mode) : k.proc == 0xD1 ? ld8(a + k.mode) : ld32(a + k.mode);
     if (now != mode) {
-        if (k.proc == 0xE4 && mode < 10) guest_call(c, kGyorgInit[mode], {a});
+        if (k.proc == 0xE4) guest_call(c, kGyorgInit[mode], {a});
         else if (k.proc == 0xE1) guest_call(c, GC(0x0211889C), {a, 0, mode});  // daDaiocta modeProc(init)
         else if (k.proc == 0xB3) guest_call(c, GC(0x023C58DC), {a, 0, mode});  // daOship modeProc(init)
         else if (k.mode_s16) st16(a + k.mode, (uint16_t)mode);
@@ -1522,9 +1546,14 @@ void coop_boat_shot(Cpu* c, uint32_t link) {
 }
 void boat_shot_from(Cpu* c, uint32_t link, Reader& r) {
     static const uint32_t buf = mem::host_alloc(0x20);  // pos at +0, angle at +0x10
-    for (int i = 0; i < 3; i++) st32(buf + 4 * i, u32_bits(r.get<float>()));
-    for (int i = 0; i < 3; i++) st16(buf + 0x10 + 2 * i, (uint16_t)r.get<int16_t>());
+    float pos[3];
+    int16_t angle[3];
+    for (float& v : pos) v = r.get<float>();
+    for (int16_t& v : angle) v = r.get<int16_t>();
     const float f = r.get<float>(), y = r.get<float>(), g = r.get<float>();
+    if (r.bad) return;
+    for (int i = 0; i < 3; i++) st32(buf + 4 * i, u32_bits(pos[i]));
+    for (int i = 0; i < 3; i++) st16(buf + 0x10 + 2 * i, (uint16_t)angle[i]);
     const uint32_t layer = guest_call(c, GC(0x025DED64));
     guest_call(c, GC(0x025DEAB4), {ld32(link + 0x2C)});
     st32(c->r[1] - 0x40 + 8, 0);
@@ -1543,15 +1572,24 @@ void coop_event(int op, int k, double now, int to) {
 }
 // the host's snapshots: a then b, t of the way (over 1: on past b)
 template <class T> T mix(T a, T b, float t) { return (T)(a + (b - a) * t); }
+// (a snapshot's places within the world, and t carried on past b at most as far as 250 ms of 30 Hz snapshots: the host's
+// crafted ones, 1 ms apart at -3e38 and +3e38, mixed to infinity)
+float coop_t(float t) { return std::clamp(t, 0.f, 1 + 250.f / 33); }
+bool coop_place_ok(const float p[3]) { return mods::coop::guard::place_ok(p); }
 constexpr size_t kRecord = 2 + 12 + 2 + 2 + 1 + 4 + 2 + 4 + 4 + 4 + 4 + 4;  // a monster's record in kMonsters
+// (none when the host sent no ship state for 500 ms: it sends one each step while its ship is there, so its last one
+// is of a ship it no longer has, left behind or gone with a stage change, not one to make or follow here)
 bool coop_host_ship(V3& pos, int16_t& yaw, bool& sail) {
     std::string a, b;
     float t;
+    if (mods::coop::sync::host_state_age(mods::coop::sync::kShip) > 500) return false;
     if (!mods::coop::sync::host_state(mods::coop::sync::kShip, a, b, t) || a.size() < 15 || b.size() < 15) return false;
     Reader ra{a}, rb{b};
     float pa[3], pb[3];
     for (int i = 0; i < 3; i++) pa[i] = ra.get<float>(), pb[i] = rb.get<float>();
     const int16_t ya = ra.get<int16_t>(), yb = rb.get<int16_t>();
+    if (ra.bad || rb.bad || !coop_place_ok(pa) || !coop_place_ok(pb)) return false;
+    t = coop_t(t);
     pos = {mix(pa[0], pb[0], t), mix(pa[1], pb[1], t), mix(pa[2], pb[2], t)};
     yaw = (int16_t)(ya + (int16_t)(yb - ya) * t), sail = rb.get<uint8_t>();
     return true;
@@ -1561,19 +1599,26 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
     namespace net = mods::coop::net;
     namespace sync = mods::coop::sync;
     if (net::role() == net::Role::kOff) { g_coop.clear(); return; }
-    static std::vector<sync::WorldMsg> held;  // (until this game is settled in its stage)
-    for (auto& m : sync::take_world()) held.push_back(std::move(m));
+    static std::vector<sync::WorldMsg> held;  // (until this game is settled in its stage; at most guard::kHeldMost)
+    for (auto& m : sync::take_world()) if (held.size() < mods::coop::guard::kHeldMost) held.push_back(std::move(m));
     if (!sync::arrived()) held.clear();
     coop_boat_shot(c, link);
     mods::coop::items::step(c);
-    for (size_t i = 0; settled && i < held.size(); i++) {
+    int monster_msgs[net::kMaxPlayers] = {};  // kMonHit and kMonGone taken from each player this step (each looks through the actors)
+    // (16 kSpawn a step at most: from the 17th on, everything is the next step's, in order)
+    const size_t step_end = settled ? sync::world_step_end(held, 16) : 0;
+    for (size_t i = 0; i < step_end; i++) {
         const sync::WorldMsg& m = held[i];
         Reader r{m.body};
+        if ((m.type == net::kMonHit || m.type == net::kMonGone) &&
+            (m.from < 0 || m.from >= net::kMaxPlayers || ++monster_msgs[m.from] > 64))
+            continue;
         if (m.type == net::kFired) {
             const bool aboard = r.get<uint8_t>();
             const V3 at{r.get<float>(), r.get<float>(), r.get<float>()};
             int16_t yaw = r.get<int16_t>();
             const int16_t up = r.get<int16_t>();
+            if (r.bad) continue;
             const uint32_t hull = g_bigship.actor(c);
             if (aboard && !hull) continue;
             if (aboard) yaw = (int16_t)(yaw + (int16_t)ld16(hull + kAngleY));
@@ -1584,7 +1629,17 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
             const uint8_t who = r.get<uint8_t>(), quarters = r.get<uint8_t>();
             const int16_t way = r.get<int16_t>();
             if (who != net::my_id() || ld8(kPlay + 0x5292)) continue;  // (not during a cutscene or event, as Anchor's)
-            g_hurt = {quarters, way};
+            // (from a player shown here, near this game's Link as its sword reaches (200 on its game; it is shown a little
+            // behind), a heart at most (a spin or jump cut), one blow each 300 ms)
+            static uint32_t last_hit[net::kMaxPlayers];
+            float p[3];
+            const uint32_t t_now = net::now_ms();
+            if (m.from < 0 || m.from >= net::kMaxPlayers || !sync::place(m.from, p) ||
+                std::hypot(p[0] - ldf32(link + kPos), p[2] - ldf32(link + kPos + 8)) > 400 ||
+                (last_hit[m.from] && t_now - last_hit[m.from] < 300))
+                continue;
+            last_hit[m.from] = t_now | 1;
+            g_hurt = {std::min<uint8_t>(quarters, 4), way};
             trace("extras: co-op: hit by player %d (%d quarter hearts)", m.from, quarters);
         } else if (m.type == net::kDamage && sync::host()) {  // a guest's hit on one of ours
             const uint16_t n = r.get<uint16_t>();
@@ -1599,13 +1654,17 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
             mods::coop::monsters::message(c, m.type, m.body);
         } else if (m.type == net::kBoatShot) {
             boat_shot_from(c, link, r);
-        } else if (m.type == net::kBombed) {
+        } else if (m.type == net::kBombed) {  // (near where its player is shown here: not a bomb put at another's feet)
+            float p[3], at[3];
+            if (m.body.size() < 21 || !sync::place(m.from, p)) continue;
+            memcpy(at, m.body.data() + 9, 12);
+            if (!(std::hypot(at[0] - p[0], at[2] - p[2]) < 2500 && std::fabs(at[1] - p[1]) < 2500)) continue;
             mods::coop::items::bombed(c, link, (const uint8_t*)m.body.data(), m.body.size());
         } else if (m.type == net::kSeaEvent) {
             const int op = r.get<uint8_t>(), k = r.get<uint8_t>();
             const double left = r.get<double>(), wx = r.get<double>(), wz = r.get<double>(), far = r.get<double>();
             const bool giants = r.get<uint8_t>();
-            if (k >= kCount) continue;
+            if (k >= kCount || r.bad) continue;
             if (op == 0) g_warn = k, g_warn_end = now + left, g_warn_x = wx, g_warn_z = wz, g_warn_far = far;
             else if (op == 1) {
                 if (g_warn == k) g_warn = -1, wind(c, 0);
@@ -1617,6 +1676,11 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
             Monster mo{r.get<int16_t>(), r.get<int8_t>(), r.get<uint32_t>(), r.get<int16_t>()};
             const float x = r.get<float>(), y = r.get<float>(), z = r.get<float>();
             const int16_t yaw = r.get<int16_t>();
+            if (r.bad) continue;
+            if (!coop_spawnable(mo) || g_coop.size() >= 64) {  // (not one the host's mods make; or too many)
+                trace("extras: co-op: the host's monster %u (proc %#x) not made here: %s", n, mo.proc, g_coop.size() >= 64 ? "64 out" : "not a shared monster");
+                continue;
+            }
             uint32_t parent = 0;
             for (const Shared& s : g_coop) if (up && s.n == up) parent = s.id;
             if (up && !parent) continue;  // (its parent is gone here)
@@ -1640,7 +1704,7 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
                 }
         }
     }
-    if (settled) held.clear();
+    if (settled) held.erase(held.begin(), held.begin() + step_end);
     // the monsters: the host's out; a guest's put where the host's are (a guest's copies all go with its stage)
     static uint32_t last_link = 0;
     if (link != last_link && sync::guest()) g_coop.clear();
@@ -1648,6 +1712,7 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
     std::string a, b;
     float t = 0;
     const bool have = sync::guest() && sync::host_state(sync::kMonsters, a, b, t);
+    t = coop_t(t);
     Bytes out;
     for (size_t j = 0; j < g_coop.size();) {
         const Shared& s = g_coop[j];
@@ -1682,16 +1747,16 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
                 o.frame = r.get<float>(), o.rate = r.get<float>();
                 o.an.idx = r.get<uint8_t>(), o.an.loop = r.get<uint8_t>(), o.an.flag = r.get<uint8_t>(), o.an.seq = r.get<uint8_t>();
                 o.an.morf = r.get<float>(), o.an.speed = r.get<float>();
-                if (k == n) return true;
+                if (k == n) return !r.bad;
             }
             return false;
         };
         Rec ra, rb;
-        if (!find(b, rb)) continue;
-        if (!find(a, ra)) ra = rb;
+        if (!find(b, rb) || !coop_place_ok(rb.p)) continue;
+        if (!find(a, ra) || !coop_place_ok(ra.p)) ra = rb;
         for (int i = 0; i < 3; i++) {
             const float v = mix(ra.p[i], rb.p[i], t);
-            st32(m + kPos + 4 * i, u32_bits(v)), st32(m + 0x300 + 4 * i, u32_bits(v));
+            if (std::isfinite(v)) st32(m + kPos + 4 * i, u32_bits(v)), st32(m + 0x300 + 4 * i, u32_bits(v));
         }
         st16(m + 0x322, (uint16_t)(int16_t)(ra.yaw + (int16_t)(rb.yaw - ra.yaw) * t)), st16(m + kAngleY, (uint16_t)(int16_t)(ra.shape + (int16_t)(rb.shape - ra.shape) * t));
         // a hit here since the host's health was last put in: to the host, whose health counts
@@ -1705,7 +1770,7 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
             c->f[1].ps0 = rb.an.morf, c->f[2].ps0 = rb.an.speed;
             guest_call(c, kind->anm_init, {m, rb.an.idx, rb.an.loop, rb.an.flag});
         }
-        if (morf) {
+        if (morf && rb.frame >= 0 && rb.frame <= 10000 && std::fabs(rb.rate) <= 4) {  // (a frame of 1e30 loops its frame control for ever)
             st32(morf + 0x98, u32_bits(rb.rate));
             if (std::fabs((float)ldf32(morf + 0x9C) - rb.frame) > 2) st32(morf + 0x9C, u32_bits(rb.frame));
         }
@@ -2729,7 +2794,22 @@ void step(Cpu* c) {
         const double away = hull ? std::hypot(ldf32(hull + kPos) - ldf32(link + kPos), ldf32(hull + kPos + 8) - ldf32(link + kPos + 8)) : 0;
         if (hull && away < 15000)  // kept in Link's room while he is near, so the room it was made in can unload
             st8(hull + kRoom, ld8(link + kRoom)), left_at = pos_of(hull), left_yaw = (int16_t)ld16(hull + kAngleY), left_one = true;
-        if (hull && riding && away > 20000 && !follow) {
+        // its execute runs only after a frame it was drawn in (fopAcStts_NOCULLEXEC 0x80 in its status +0x2E0, GC +0x1C4:
+        // fopAc_Execute 025D475C), and only that execute (set_mtx) moves its model matrix (its culling box too), its deck's
+        // collision and its cabin door (the wheel, sail, flag and catapult copy the matrix themselves). Put by us where it
+        // was not seen, it froze where it was last drawn and its door stayed where it was made: beside the boat, 400 up.
+        // So it runs unseen while near (where its room is kept as Link's, so its own room setting can't lose it)
+        if (hull) st32(hull + 0x2E0, away < 15000 ? ld32(hull + 0x2E0) & ~0x80u : ld32(hull + 0x2E0) | 0x80u);
+        // (a guest: the host's ship only while the host's is near: made and gone by where the host's is, not where this
+        // copy is: made beside this game's boat, which may be far from Link, it was gone again before its first put)
+        const double host_away = follow ? std::hypot(hp.x - ldf32(link + kPos), hp.z - ldf32(link + kPos + 8)) : 0;
+        const bool host_near = follow && host_away < 15000;
+        // (and a guest's copy goes when the host, out on the sea, has had no ship for 3 s: the host's world has none there.
+        // A shorter gap, a late packet, only leaves it where it is; so does the host in her cabin, a stage of its own,
+        // where it sends none but the ship waits, and so does this Link on her deck)
+        const bool host_gone = mods::coop::sync::guest() && !follow && !deck && mods::coop::sync::host_in("sea") &&
+                               mods::coop::sync::host_state_age(mods::coop::sync::kShip) > 3000;
+        if (hull && (follow ? host_away > 20000 : host_gone || (riding && away > 20000))) {
             // with its children, which its delete leaves (Psail, its flag, the catapult Touseki, the wheel Kaji, the
             // door: their ids at +0x478..+0x498, decomp +0x2E8..+0x308): the sail and the catapult read the ship
             // through a static pointer every step and crashed with it gone; and our deck cannons
@@ -2738,13 +2818,18 @@ void step(Cpu* c) {
             for (Single& s : g_cannon)
                 if (s.actor(c)) guest_call(c, GC(0x025D57E4), {s.id}), s = Single{};
             g_bigship = Single{}, left_one = false;
-            trace("extras: Big ship left far behind: it waits for his next outing");
+            trace(follow ? "extras: Big ship: the host's is far off: gone here until it is near"
+                  : host_gone ? "extras: Big ship: the host's is gone: gone here too"
+                  : "extras: Big ship left far behind: it waits for his next outing");
         } else if (!hull) {
             const bool back = left_one && std::hypot(left_at.x - ldf32(link + kPos), left_at.z - ldf32(link + kPos + 8)) < 15000;
             static const double off = getenv("WWHD_BIGSHIP_OFF") ? atof(getenv("WWHD_BIGSHIP_OFF")) : 3500;  // (test aid)
             V3 to = back ? left_at : to_world(pos_of(korl), yaw, {-off, 0, 0});
             to.y = ldf32(korl + kPos + 4);
-            if ((follow || ((riding || back) && (back || (made_at < g_out_since && isle(to) >= 6000 && !land(to, yaw))))) && g_bigship.wanted(c, now)) {
+            // (never a guest's own: before the host's first ship state it made its own beside its boat, then put it
+            // where the host's is, door left behind)
+            const bool own_due = !mods::coop::sync::guest() && (riding || back) && (back || (made_at < g_out_since && isle(to) >= 6000 && !land(to, yaw)));
+            if ((host_near || own_due) && g_bigship.wanted(c, now)) {
                 made_at = now;
                 Spawner none;
                 g_bigship.id = spawn(c, none, kPirates, korl, 0, false, 0, false);
@@ -3235,7 +3320,7 @@ void step(Cpu* c) {
         screenshot::request();
         trace("extras: frame");
     }
-    // test aid: WWHD_TEST_STAGE="<stage> <room> <point>" goes there (the next stage asked for) once, 5 s after a file loads
+    // test aid: WWHD_TEST_STAGE="<stage> <room> <point>" (or <stage>:<room>:<point>) goes there (the next stage asked for) once, 5 s after a file loads
     if (static const char* e = getenv("WWHD_TEST_STAGE"); e) {
         static double at = -1;
         if (fresh && at == -1) at = now + 5;
@@ -3243,7 +3328,9 @@ void step(Cpu* c) {
             at = -2;
             char name[8] = {};
             int room = 0, point = 0;
-            sscanf(e, "%7s %d %d", name, &room, &point);
+            std::string spec = e;  // ("sea:44:0" too: tools/duo.sh's HOST_ENV/GUEST_ENV can't hold spaces)
+            std::replace(spec.begin(), spec.end(), ':', ' ');
+            sscanf(spec.c_str(), "%7s %d %d", name, &room, &point);
             for (int i = 0; i < 8; i++) st8(kPlay + 0x5140 + i, (uint8_t)name[i]);
             st16(kPlay + 0x5148, (uint16_t)point), st8(kPlay + 0x514A, (uint8_t)room), st8(kPlay + 0x514B, 0xFF);
             st8(kPlay + 0x514D, 0), st8(kPlay + 0x514C, 1);

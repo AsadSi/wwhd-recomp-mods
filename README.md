@@ -19,6 +19,10 @@ Shadow Beast, extra monsters, and an experimental online co-op ([how to play](do
 play without them. Third-party credits are in [NOTICE](NOTICE). You need your own copy of the game;
 nothing from it is included here.
 
+Online co-op 1.0 is tested on macOS only; on the other systems it is untested for 1.0. It has no login and
+no encryption, so play over Tailscale (or another VPN) rather than forwarding a port: see
+[Security](docs/online-coop.md#security-before-you-forward-a-port).
+
 | | | |
 |---|---|---|
 | ![Sailing at night with a huge shadow passing under the boat](docs/images/night-sea.png) | ![Tetra's pirate ship at sea](docs/images/tetras-ship.png) | ![Inside the ship's cabin](docs/images/ship-cabin.png) |
@@ -29,6 +33,20 @@ nothing from it is included here.
 ## What's new in this update
 
 ### Next update
+
+**v1.0: online co-op** ([how to play](docs/online-coop.md), [release notes](docs/release-notes-1.0.md))
+
+- **Online co-op 1.0:** one player hosts their Quest Log and up to three friends join it: the story, chests,
+  items, rupees, sea events and monsters are shared, you see and hear the others where they are, and voice chat
+  is there if you switch it on. Play over Tailscale (or another VPN): co-op has no login and no encryption.
+- **The other players on the sea chart:** on the GamePad's MAP page, where they are and the way they face, each in
+  their tunic colour. Show the GamePad screen (Display: its own window or picture-in-picture) and press the game's
+  L button; the MAP page is there once you have the Pirate's Charm (early in the story).
+- **Hardened against a hostile player:** a second security review of everything another player can send, with
+  fixes and tests, and the network code fuzzed.
+- Tested on macOS only, as two to four copies on one Mac with the real game (`tools/coop-smoke.sh`); co-op on
+  Windows, Linux and Android is untested for 1.0, and so is play between two computers. Every check passed on the
+  final build; how the others sit on the sea's waves was only looked at in a few screenshots.
 
 ### v0.2.11
 
@@ -868,7 +886,7 @@ twice is marked with a warning. Changes apply immediately, also while playing. A
 controller sticks and an option to invert the camera's up/down are at the bottom, with **Reset to
 Defaults…**. The mapping is saved to `~/Library/Application Support/WWHD/controls.json`
 (`WWHD_CONTROLS=<file>` uses another file); deleting it restores the defaults. The app's
-single-key shortcuts (R, O, M, N, 6–9, P, F1–F5, F12) and Esc can't be bound. The **Screenshot**
+single-key shortcuts (R, O, M, N, 6–9, F1–F5, Shift+P, Shift+F12) and Esc can't be bound. The **Screenshot**
 key (row "Photo", **F10** by default) is bound here like a button, to a key or a controller input.
 
 The **Graphics** menu in the menu bar switches fixes and enhancements while playing (the TV
@@ -879,7 +897,7 @@ ambient-occlusion mode (**O** cycles), full-size occlusion depth (**M**), 16x an
 filtering (**N**), the aspect ratio, the renderer (Metal or Vulkan), **Take Screenshot** (**F10**,
 rebindable in Controls: the TV picture as a PNG at the internal resolution, without the settings
 overlay, in `~/Library/Application Support/wwhd/screenshots`; also *Open Screenshots Folder* and an
-option to save the GamePad screen too), and a frame capture for debugging (**P** or fn+F12, written to `captures/`;
+option to save the GamePad screen too), and a frame capture for debugging (**Shift+P** or Shift+fn+F12, written to `captures/`; the game pauses while it is written, about 100 MB;
 captures contain game imagery, so keep them to yourself). The Graphics choices are remembered
 between launches (macOS preferences; `defaults delete wwhd` resets them).
 True 60 (**7**) computes Link and the camera at 60 Hz while the game state after every 30 Hz step
