@@ -216,7 +216,7 @@ std::string make_datagram(Rng& r) {
         return p + testing::head(0, 0, 0) + std::string("\0\0\0\0", 4) + (char)net::kBye + std::string((const char*)&t, 4);
     }
     const uint8_t kind = r.below(4) == 0 ? (uint8_t)r.below(256) : r.below(3) == 0 ? 0xFE : r.below(2) ? 0 : (uint8_t)(1 + r.below(8));
-    p += testing::head(kind, (uint8_t)r.below(256), r.below(16));
+    p += testing::head(kind, (uint8_t)r.below(256), r.below(4) == 0 ? r.below(16) : r.below(3));  // (an ack past what was sent: dropped)
     if (kind == 0) {
         uint32_t first = !clean && r.below(3) == 0 ? r.next() : 1 + r.below(clean ? 4 : 12);
         p.append((const char*)&first, 4);

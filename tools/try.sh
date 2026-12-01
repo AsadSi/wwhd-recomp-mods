@@ -232,9 +232,18 @@ STATE=("WWHD_PORTABLE_LOAD=${STATE_FILE:-$ROOT/save/haunted.wwstate}" WWHD_QUICK
 [ -n "${OWN_SAVE:-}" ] && STATE=() SKIP=
 # EXTRA and MORE hold NAME=value words, split as the shell would: a quoted value keeps its spaces
 # (MORE="WWHD_TEST_STAGE='Obombh 0 0' WWHD_COOP=host:7777"), not cut at each space
-VARS=()
-while IFS= read -r -d '' w; do VARS+=("$w"); done < <(python3 -I -c 'import shlex, sys
-sys.stdout.write("".join(w + "\0" for w in shlex.split(sys.argv[1])))' "$EXTRA ${MORE:-} $SKIP")
+# (bash can't see the exit status of a process substitution: the split ends with the word --ok--, and without it, e.g.
+# an unbalanced quote as in MORE="WWHD_COOP_NAME=Asad's", try.sh stops instead of starting the game without them all)
+ALL=()
+while IFS= read -r -d '' w; do ALL+=("$w"); done < <(python3 -I -c 'import shlex, sys
+try:
+    words = shlex.split(sys.argv[1])
+except ValueError as e:
+    sys.exit("try.sh: %s in EXTRA/MORE: %s" % (e, sys.argv[1]))
+sys.stdout.write("".join(w + "\0" for w in words + ["--ok--"]))' "$EXTRA ${MORE:-} $SKIP")
+n=${#ALL[@]}
+[ "$n" -gt 0 ] && [ "${ALL[n-1]}" = --ok-- ] || { echo "try.sh: EXTRA/MORE could not be split (an unbalanced quote?): $EXTRA ${MORE:-}"; exit 1; }
+VARS=(); [ "$n" -gt 1 ] && VARS=("${ALL[@]:0:n-1}")
 for w in ${VARS[@]+"${VARS[@]}"}; do [[ "$w" == [A-Za-z_]*=* ]] || { echo "try.sh: not NAME=value: $w"; exit 1; }; done
 RUN=(env ${VARS[@]+"${VARS[@]}"} WWHD_PROBE="$ROOT/build/try/probe$T.txt" WWHD_SCREENSHOT_DIR="$ROOT/build/try/shots$T" WWHD_LIVE_PAD="$ROOT/build/try/pad$T.txt"
      ${STATE[@]+"${STATE[@]}"} WWHD_MODS_TRACE="$TRACE" ./build/cmake/wwhd ${SAVE:+--save "$SAVE"})

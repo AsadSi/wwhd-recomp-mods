@@ -44,11 +44,25 @@ pass() { echo "PASS $1: $2"; RESULTS+=("PASS $1"); }
 fail() { echo "FAIL $1: $2"; RESULTS+=("FAIL $1"); }
 
 # ---- the copies ----
+stop_copies() {  # duo.sh stop, then wait for them to be gone (SIGTERM: a hung copy never quits by itself; -9 after 15 s)
+  tools/duo.sh stop > /dev/null 2>&1
+  local i
+  for i in $(seq 1 15); do [ "$(tools/duo.sh count)" = 0 ] && return 0; sleep 1; done
+  log "copies still running 15 s after the stop: killed"
+  kill -9 $(tools/duo.sh pids) 2> /dev/null; sleep 1
+  [ "$(tools/duo.sh count)" = 0 ]
+}
+START_WHY=   # why the last start() failed (joined() reports it, so the check fails with the real reason)
 start() {  # [VAR=value ...]: duo.sh with these (PLAYERS, HOST_ENV, GUEST_ENV, CHAOS, WANDER, ...)
-  tools/duo.sh stop > /dev/null 2>&1; sleep 2
-  rm -f "$TRY"/probe-*.txt "$TRY"/probe-*.txt.out "$TRY"/pad-*.txt
+  START_WHY=
+  stop_copies || { START_WHY="the last check's copies would not stop: $(tools/duo.sh pids | tr '\n' ' ')"; return 1; }
+  sleep 1
+  # (and the copies' logs: duo.sh rewrites only those of the copies it starts, and crashed() reads them all, so an
+  # old guest4's crash would fail every later check)
+  rm -f "$TRY"/probe-*.txt "$TRY"/probe-*.txt.out "$TRY"/pad-*.txt "$TRY"/duo-*.log "$TRY/duo.out"
   touch "$TRY/smoke.mark"; sleep 1
-  env GUEST_AFTER="${GUEST_AFTER:-10}" "$@" tools/duo.sh coop > "$TRY/duo.out" 2>&1
+  env GUEST_AFTER="${GUEST_AFTER:-10}" "$@" tools/duo.sh coop > "$TRY/duo.out" 2>&1 ||
+    { START_WHY="duo.sh refused: $(tr '\n' ' ' < "$TRY/duo.out")"; return 1; }
 }
 trace() {  # tag: its newest trace since the start
   find "$TRY" -maxdepth 1 -name "coop-$1-*.txt" -newer "$TRY/smoke.mark" 2>/dev/null | sort | tail -1
@@ -83,7 +97,9 @@ pid_of() {  # tag: its process (a guest by its save copy; the host plays save/ i
 crashed() {  # why, if a copy crashed since the start (nothing: none did)
   local c; c=$(find captures -maxdepth 1 -name 'crash-*' -newer "$TRY/smoke.mark" 2>/dev/null | head -1)
   [ -n "$c" ] && { echo "crash log $c"; return; }
-  grep -lE "Segmentation|Abort trap|Assertion failed|terminating due to|EXC_BAD" "$TRY"/duo-*.log 2>/dev/null | head -1 | sed 's/^/crash in /'
+  local f; for f in $(find "$TRY" -maxdepth 1 -name 'duo-*.log' -newer "$TRY/smoke.mark" 2>/dev/null); do
+    grep -qE "Segmentation|Abort trap|Assertion failed|terminating due to|EXC_BAD" "$f" && { echo "crash in $f"; return; }
+  done
 }
 expect_alive() {  # n: that many copies still running, and no crash
   local why; why=$(crashed); [ -n "$why" ] && { echo "$why"; return 1; }
@@ -91,6 +107,7 @@ expect_alive() {  # n: that many copies still running, and no crash
 }
 joined() {  # n guests: each welcomed and in the host's world; the host's ping line for each
   local i tag
+  [ -z "$START_WHY" ] || { echo "$START_WHY"; return 1; }
   for i in $(seq 1 "$1"); do
     tag=guest$([ "$i" -gt 1 ] && echo "$i")
     wait_for "$tag" "welcomed as player $i" "${JOIN_WAIT:-150}" > /dev/null || { echo "$tag not welcomed as player $i"; return 1; }
@@ -99,6 +116,15 @@ joined() {  # n guests: each welcomed and in the host's world; the host's ping l
   for i in $(seq 1 "$1"); do
     wait_for host "player $i: ping" 60 > /dev/null || { echo "no poses from player $i on the host"; return 1; }
   done
+}
+host_runs() {  # the host's game still steps (not stalled with its process alive): a probe read is answered
+  local i out="$TRY/probe-host.txt.out"
+  for i in 1 2; do
+    rm -f "$out"; sleep 1.1; printf 'peek 101F84DC 4\n' > "$TRY/probe-host.txt"
+    local end=$(( $(date +%s) + 15 ))
+    while [ "$(date +%s)" -lt "$end" ]; do grep -q '^101F84DC' "$out" 2>/dev/null && return 0; sleep 1; done
+  done
+  echo "the host's game stopped answering (alive but stalled)"; return 1
 }
 ok_or() { local name=$1 why=$2; [ -z "$why" ] && return 0; fail "$name" "$why"; return 1; }
 
@@ -173,20 +199,29 @@ c_song() {
   start
   local why; why=$(joined 1) || { fail song "$why"; return; }
   sleep 8
-  local before; before=$(has host "player 1: ping" | sed -E 's/.* ([0-9]+) sounds.*/\1/')
+  # (each host ping line counts the guest's sounds of the last 5 s, every sound at the guest's Link, not only the
+  # conducting: so the count is taken only from lines written after the notes, against as long a quiet stretch with
+  # the Wind Waker up before them; raising it makes a sound of its own, kept out of both)
+  local f; f=$(trace host); [ -n "$f" ] || { fail song "no host trace"; return; }
   # D-pad Up raises the Wind Waker (in the boat too). The right stick plays the notes (the game's C stick: the left
   # one only changes the meter, which stops the beat), and the beat starts with the first note. The Wind's Requiem:
   # up, left, right, each held a whole beat (3/4: 1 s)
-  pad guest 200 0 0 0.3; sleep 2
-  local dir
+  pad guest 200 0 0 0.3; sleep 7
+  local n0 n1 quiet notes dir
+  n0=$(wc -l < "$f"); sleep 11; n1=$(wc -l < "$f")
+  quiet=$(sounds_in "$f" "$((n0 + 1)),${n1}p")
   for dir in "0 1" "-1 0" "1 0"; do echo "0 0 0 $dir" > "$TRY/pad-guest.txt"; sleep 1; done
   echo "0 0 0" > "$TRY/pad-guest.txt"
   sleep 8
-  local s; s=$(count host "player 1: ping.* [1-9][0-9]* sounds")
-  local l; l=$(has host "player 1: ping.* [1-9][0-9]* sounds"); [ -n "$l" ] || l=$(has host "player 1: ping")
-  [ "$s" -gt 0 ] || { fail song "no sounds from the guest on the host (before: ${before:-?}): $l"; return; }
+  notes=$(sounds_in "$f" "$((n1 + 1)),\$p")
+  local l; l=$(sed -n "$((n1 + 1)),\$p" "$f" | grep -E "player 1: ping.* [1-9][0-9]* sounds" | tail -1 | cut -c1-200)
+  [ "$notes" -gt "$quiet" ] ||
+    { fail song "no more sounds from the guest on the host with the notes ($notes) than without ($quiet): $(has host 'player 1: ping')"; return; }
   why=$(expect_alive 2) || { fail song "$why"; return; }
-  pass song "$l"
+  pass song "$notes guest sounds with the notes, $quiet before without: $l"
+}
+sounds_in() {  # trace sed-range: the guest's sounds summed over the host's "player 1: ping" lines in that range
+  sed -n "$2" "$1" | grep -E "player 1: ping.* [0-9]+ sounds" | sed -E 's/.* ([0-9]+) sounds.*/\1/' | awk '{ s += $1 } END { print s + 0 }'
 }
 c_monsters() {
   start WWHD_TEST_STAGE="$MONSTER_STAGE"
@@ -253,7 +288,7 @@ c_cutscene() {
   local why; why=$(joined 1) || { fail cutscene "$why"; return; }
   sleep 12; probe guest "poke goto 1"; sleep 8; probe host "poke event 1"
   local l; l=$(wait_for host "cutscene $ev: to the guests" 20) || { fail cutscene "the host's event did not start as a cutscene: $(has host 'plays event|\(test\) event')"; return; }
-  local g; g=$(wait_for guest "cutscene $ev (plays here|: not here)" 20) || { fail cutscene "the guest did not take it"; return; }
+  local g; g=$(wait_for guest "cutscene $ev( plays here|: not here)" 20) || { fail cutscene "the guest did not take it"; return; }
   sleep 30; why=$(expect_alive 2) || { fail cutscene "$why"; return; }
   grep -q "plays here" <<< "$g" && pass cutscene "$l; guest: $g" || fail cutscene "guest: $g"
 }
@@ -271,13 +306,18 @@ c_players() {  # n
   pass "players$n" "$(has host "player $((n - 1)): ping")${nofit:+ (heap: $nofit)}"
 }
 c_chaos() {  # profile
-  local prof=$1; start CHAOS="$prof" CHAOS_SEED=7
+  local prof=$1; start CHAOS="$prof" CHAOS_SEED=7 || { fail "$prof" "$START_WHY"; return; }
   if [ "$prof" = hell ]; then
     local w; w=$(JOIN_WAIT=180 joined 1) && { sleep 60; local why; why=$(expect_alive 2) || { fail hell "$why"; return; }
+      why=$(host_runs) || { fail hell "$why"; return; }
       pass hell "joined through hell; $(has host 'player 1: ping|left')"; return; }
-    # not joined: that's allowed through hell, but cleanly (a refusal, a timeout) and the host still running
+    # not joined: that's allowed through hell, but cleanly (the guest refused, or told no answer and back to the
+    # title, not stuck joining) and the host still stepping
     local why; why=$(expect_alive 1) || { fail hell "$why"; return; }
-    pass hell "no join through hell (allowed), no crash: $(has guest 'coop: (refused|back to the title|stopped)')"
+    why=$(host_runs) || { fail hell "$why"; return; }
+    local end; end=$(wait_for guest 'coop: (the host refused|refused|back to the title|stopped)' 60) ||
+      { fail hell "not joined, and the guest neither refused nor back at the title: $(has guest 'coop:')"; return; }
+    pass hell "no join through hell (allowed), cleanly: $end"
     return
   fi
   local why; why=$(JOIN_WAIT=180 joined 1) || { fail "$prof" "$why"; return; }
@@ -309,11 +349,18 @@ run() {
   esac
   log "$1 done"
 }
+# the copies, the chaos relay and the WANDER loop ignore Ctrl-C (background jobs of non-interactive shells): stopped
+# here, on Ctrl-C or a kill as at the end (KEEP=1 keeps the copies)
+cleanup() {
+  [ -n "${KEEP:-}" ] || stop_copies
+  rm -rf "$TRY"/shots-* "$TRY"/probe-*.txt "$TRY"/probe-*.txt.out "$TRY/smoke.mark"
+}
+trap 'trap - INT TERM; echo; echo "coop-smoke: stopped"; cleanup; exit 130' INT TERM
 CHECKS=("$@")
 [ ${#CHECKS[@]} -gt 0 ] || CHECKS=(join drop voice progress items interior chest song monsters door gfall hfall cutscene players3 players4 bad_wifi hell)
 for c in "${CHECKS[@]}"; do run "$c"; done
-[ -n "${KEEP:-}" ] || { tools/duo.sh stop > /dev/null 2>&1; sleep 1; }
-rm -rf "$TRY"/shots-* "$TRY"/probe-*.txt "$TRY"/probe-*.txt.out "$TRY/smoke.mark"
+trap - INT TERM
+cleanup
 echo
 echo "coop-smoke: $(printf '%s\n' "${RESULTS[@]}" | grep -c '^PASS') passed, $(printf '%s\n' "${RESULTS[@]}" | grep -c '^FAIL') failed"
 printf '%s\n' "${RESULTS[@]}" | grep -q '^FAIL' && exit 1

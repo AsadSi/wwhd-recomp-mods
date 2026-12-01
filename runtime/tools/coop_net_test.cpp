@@ -13,6 +13,7 @@
 
 #include "coop_wire.h"
 #include "mods/coop_item_ids.h"
+#include "mods/coop_sync.h"
 
 using namespace coop_test;
 namespace testing = net::testing;
@@ -195,6 +196,8 @@ static void threads() {
 static void items() {
     namespace pr = mods::coop::progress;
     CHECK(pr::item_ok(pr::kInventory + 0, 0x20));   // telescope
+    CHECK(pr::item_ok(pr::kInventory + 1, 0x78) && pr::item_ok(pr::kInventory + 1, 0x77));  // sail, HD swift sail (SAIL-1)
+    CHECK(!pr::item_ok(pr::kInventory + 1, 0x76));
     CHECK(!pr::item_ok(pr::kInventory + 0, 0x21));  // not in the telescope's slot
     CHECK(pr::item_ok(pr::kInventory + 12, 0x36));  // bow with light arrows
     CHECK(pr::item_ok(pr::kInventory + 15, 0x57));  // a fairy in a bottle
@@ -241,15 +244,34 @@ static void half_open() {
     net::stop(nullptr);
 }
 
-// NET-2: what one link may make the host queue is bounded: a guest relaying faster than another takes is dropped (not
+// NET-2: what one link may make the host queue is bounded: a guest relaying far more than play makes is dropped (not
 // the slower one), a link that never acks is dropped once 4096 messages wait, and at most 128 messages are taken from
-// a link in one poll (the rest come again)
+// a link in one poll (the rest come again). Sounds and effects past their budget (a guest holding Turbo) are only not
+// passed on
 static void bounded() {
     {
         Recorder h;
         host_with_guest(h);
         feed(local(kGuestB), control(0, 1, {{net::kHello, 0, hello_body("B")}}), h);
         std::vector<Msg> flood(2000, Msg{net::kEffect, 0, std::string()});
+        uint32_t first = 2;
+        feed(local(kGuestA), control(0, first, flood), h);
+        for (int k = 0; k < 40; k++) {
+            first += (uint32_t)std::min<size_t>(128, h.messages.size());
+            h.messages.clear();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            feed(local(kGuestA), control(0, first, flood), h);
+            feed(local(kGuestB), testing::head(0, 0, 0), h);
+        }
+        CHECK(testing::link_on(1) && testing::link_on(2));  // (A sent 5000+ effects: kept, B not flooded)
+        CHECK(testing::queued(2) < 2048);
+        net::stop(nullptr);
+    }
+    {
+        Recorder h;
+        host_with_guest(h);
+        feed(local(kGuestB), control(0, 1, {{net::kHello, 0, hello_body("B")}}), h);
+        std::vector<Msg> flood(2000, Msg{net::kProgress, 0, std::string(5, 'p')});
         uint32_t first = 2;
         feed(local(kGuestA), control(0, first, flood), h);
         CHECK(h.messages.size() <= 128);
@@ -272,6 +294,48 @@ static void bounded() {
         CHECK(sent < 4096 && testing::queued(1) <= 4096);
         net::poll(h);
         CHECK(!testing::link_on(1) && h.left_ids == std::vector<int>{1});
+        net::stop(nullptr);
+    }
+}
+
+// a guest sending at a normal rate stays on while another guest's link is far behind (that one is the
+// slow one: it is spared the sounds and effects passed on, still sent the rest, and dropped only when its queue is full)
+static void slow_receiver() {
+    Recorder h;
+    host_with_guest(h);
+    feed(local(kGuestB), control(0, 1, {{net::kHello, 0, hello_body("B")}}), h);
+    for (int k = 0; k < 2100; k++) CHECK(net::send(2, net::kProgress, "p"));  // (the host's own traffic: B acks none)
+    const size_t b = testing::queued(2);
+    CHECK(b >= 2048);
+    feed(local(kGuestA), control(0, 2, {{net::kSound, 0, std::string(44, 's')}, {net::kEffect, 0, std::string(8, 'e')}, {net::kProgress, 0, std::string(5, 'p')}}), h);
+    CHECK(testing::link_on(1) && testing::link_on(2));
+    CHECK(h.messages.size() == 3);
+    CHECK(testing::queued(2) == b + 1);  // (the progress only)
+    net::stop(nullptr);
+}
+
+// from a spoofed address, a refusal after the welcome does not end the session, and an ack of a message
+// never sent does not empty the link's queue
+static void spoofed() {
+    {
+        Recorder h;
+        std::string why;
+        CHECK(net::start(net::Role::kGuest, "127.0.0.1", 40150, "G", 1, why));
+        feed(local(40150), control(0, 1, {{net::kWelcome, 0, std::string{(char)1, 0}}}), h);
+        CHECK(net::my_id() == 1);
+        feed(local(40150), testing::head(0xFE, 0, 0) + "Go away", h);
+        CHECK(testing::left_why().empty());
+        net::stop(nullptr);
+    }
+    {
+        Recorder h;
+        host_with_guest(h);
+        CHECK(testing::queued(1) == 2);  // (the welcome, the host's "joined")
+        feed(local(kGuestA), testing::head(0, 0, 0xFFFFFFFFu), h);
+        feed(local(kGuestA), testing::head(0, 0, 3), h);
+        CHECK(testing::queued(1) == 2);
+        feed(local(kGuestA), testing::head(0, 0, 2), h);
+        CHECK(testing::queued(1) == 0);
         net::stop(nullptr);
     }
 }
@@ -308,6 +372,67 @@ static void goodbye() {
     }
 }
 
+// a guest the host drops by a rule is told why (a goodbye with its link's number and the reason), and a
+// guest shows that reason
+static void told_why() {
+#ifdef _WIN32
+    using sock = SOCKET;
+#else
+    using sock = int;
+#endif
+    // (guest A at a port of its own, to read what the host sends it: a free one, as other tests may run at the same time)
+    const sock a = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in at = local(0);
+    CHECK(bind(a, (const sockaddr*)&at, sizeof at) == 0);
+    socklen_t al = sizeof at;
+    CHECK(getsockname(a, (sockaddr*)&at, &al) == 0);
+#ifdef _WIN32
+    u_long nb = 1;
+    ioctlsocket(a, FIONBIO, &nb);
+#else
+    fcntl(a, F_SETFL, O_NONBLOCK);
+#endif
+    {
+        Recorder h;
+        std::string why;
+        CHECK(net::start(net::Role::kHost, "", 0, "Host", 0, why));
+        feed(local(ntohs(at.sin_port)), control(0, 1, {{net::kHello, 0, hello_body("A")}}), h);
+        CHECK(testing::link_on(1));
+        const uint32_t t = testing::token(1);
+        for (int k = 0; k < 5000; k++) net::send(1, net::kProgress, "p");
+        net::poll(h);
+        CHECK(!testing::link_on(1));
+        // (the host's earlier control packets come first: the goodbye is looked for among them)
+        const std::string want = std::string("\0\0\0\0", 4) + (char)net::kBye + std::string((const char*)&t, 4) + "too far behind";
+        char buf[8192];
+        bool told = false;
+        for (int k = 0; k < 200 && !told; k++) {
+            const int n = (int)recvfrom(a, buf, sizeof buf, 0, nullptr, nullptr);
+            if (n < 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            else told = n == (int)(testing::head_size() + want.size()) && std::string(buf + testing::head_size(), want.size()) == want;
+        }
+        CHECK(told);
+        net::stop(nullptr);
+    }
+#ifdef _WIN32
+    closesocket(a);
+#else
+    close(a);
+#endif
+    {
+        Recorder h;
+        std::string why;
+        CHECK(net::start(net::Role::kGuest, "127.0.0.1", 40150, "G", 1, why));
+        std::string w{(char)1, 1};
+        const uint32_t t = 0x2468ACE1;
+        w.append((const char*)&t, 4);
+        feed(local(40150), control(0, 1, {{net::kWelcome, 0, w}}), h);
+        feed(local(40150), bye(t) + "too far behind", h);
+        CHECK(testing::left_why() == "The host dropped you: too far behind");
+        net::stop(nullptr);
+    }
+}
+
 // F4: a guest's cannon shots, boat shots and bombs are taken a few a second (each makes an actor in every game)
 static void shots() {
     Recorder h;
@@ -322,11 +447,44 @@ static void shots() {
     net::stop(nullptr);
 }
 
+// DOOR-1: a guest's second door soon after its first is asked, not dropped (the guest asks once and waits); only a
+// change to an ask still waiting is limited
+void door_asks() {
+    namespace sy = mods::coop::sync;
+    std::deque<sy::DoorAsk> q;
+    uint32_t made = 0;
+    CHECK(sy::door_ask_take(q, 1, "A", 1000, made) && q.size() == 1);
+    q.pop_front();                                                   // answered (No)
+    CHECK(sy::door_ask_take(q, 1, "B", 2500, made) && q.size() == 1 && q.front().stage == "B");  // 1.5 s on: asked
+    CHECK(sy::door_ask_take(q, 1, "B", 2600, made) && q.size() == 1 && q.front().no == made);    // the same: kept
+    CHECK(!sy::door_ask_take(q, 1, "C", 3000, made) && q.front().stage == "B");                  // changed too soon: refused
+    CHECK(sy::door_ask_take(q, 2, "C", 3000, made) && q.size() == 2);                             // another guest
+    CHECK(sy::door_ask_take(q, 1, "C", 7600, made) && q.size() == 2 && q.front().stage == "C");   // 5 s on: the newest
+}
+
+// SPAWN-1: past 16 kSpawn a step, the rest wait in order (a kKill after a held-back kSpawn waits with it)
+void world_steps() {
+    namespace sy = mods::coop::sync;
+    namespace nt = mods::coop::net;
+    std::vector<sy::WorldMsg> held;
+    CHECK(sy::world_step_end(held, 16) == 0);
+    for (int k = 0; k < 20; k++) held.push_back({0, nt::kSpawn, std::string(1, (char)k)});
+    held.insert(held.begin() + 3, {0, nt::kFired, ""});
+    held.push_back({0, nt::kKill, std::string(1, (char)18)});
+    CHECK(sy::world_step_end(held, 16) == 17);  // the 16 spawns and the shot among them; the 17th spawn on wait
+    CHECK(held[17].type == nt::kSpawn && held.back().type == nt::kKill);
+    held.erase(held.begin(), held.begin() + 17);
+    CHECK(sy::world_step_end(held, 16) == held.size());  // next step: the rest, the kill after its spawn
+}
+
 int main() {
     names();
     shots();
     goodbye();
     bounded();
+    slow_receiver();
+    spoofed();
+    told_why();
     half_open();
     one_join();
     mtu();
@@ -335,6 +493,8 @@ int main() {
     threads();
     live_link();
     items();
+    door_asks();
+    world_steps();
     std::puts("coop_net_test: ok");
     return 0;
 }

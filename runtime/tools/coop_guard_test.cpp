@@ -140,6 +140,13 @@ void join_state() {
     pstate::State r;
     CHECK(pstate::read(text, r, why) && guard::join_ok(r, why));
     CHECK(r.savedata[0x03C + 3] == 0xFF && r.savedata[0x03C] == 0x20 && pstate::savedata_checksum_ok(r.savedata));
+    // SAIL-1: the host's HD swift sail (0x77) in the sail slot is kept, not emptied
+    s = world(), s.savedata[0x03C + 1] = 0x77;
+    pstate::seal_savedata(s.savedata);
+    text = pstate::write(s, why);
+    r = pstate::State();
+    CHECK(pstate::read(text, r, why) && guard::join_ok(r, why));
+    CHECK(r.savedata[0x03C + 1] == 0x77);
 }
 
 // F4: a token bucket: a burst, then the rate

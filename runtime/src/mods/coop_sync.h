@@ -3,7 +3,9 @@
 // host is gone. The world the players share (Tetra's ship, cannon shots, sea events, the host's monsters) is
 // extras.cpp's, through world_messages() / host_state().
 #pragma once
+#include <algorithm>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -59,8 +61,21 @@ bool hud_hidden();
 // the world's reliable messages to this game (kFired, kSeaEvent, kHit, monster spawns and deaths), in order
 struct WorldMsg { int from; net::Msg type; std::string body; };
 std::vector<WorldMsg> take_world();
+// how many of the held messages a step takes: all, or those before the (spawns+1)th kSpawn. The rest wait, in order,
+// for the next step: a kKill or kHit is never taken before the kSpawn it follows (the kill found nothing
+// and the monster made a step later was never removed)
+inline size_t world_step_end(const std::vector<WorldMsg>& held, int spawns) {
+    for (size_t i = 0; i < held.size(); i++)
+        if (held[i].type == net::kSpawn && --spawns < 0) return i;
+    return held.size();
+}
 // the host's newest state of a kind, shown 100 ms behind: two snapshots around then and how far between (t 0..1)
 bool host_state(Kind k, std::string& a, std::string& b, float& t);
+// how long ago (ms, on the clock states are shown by) the host's newest state of that kind was; INT32_MAX: none yet.
+// A state the host stopped sending (its ship gone) stays the newest for ever: this tells it from a live one
+int32_t host_state_age(Kind k);
+// the host's newest pose is in that stage ("sea": out on the sea, not in Tetra's cabin or ashore in another stage)
+bool host_in(const char* stage);
 // the same for any player's states
 bool state_of(int from, Kind k, std::string& a, std::string& b, float& t);
 // who runs the monsters of a place (stage, room): the host where the host is; elsewhere the player who came first,
@@ -74,5 +89,19 @@ void go_to(int id);
 // the other players at sea (the stage "sea"), for the sea chart's markers (aspect.cpp; any thread): world x, z, heading
 struct MapMark { float x, z; int16_t yaw; int tunic; };  // tunic: 0 green, 1 red, 2 blue, 3 purple (coop_net)
 std::vector<MapMark> map_marks();
+
+// the host's queue of guests' door asks (one each, its newest; the panel asks about the first). A guest asks once per
+// door and waits for the answer, so a new ask is always taken; only a change to one still waiting is limited, to one
+// in 5 s (a crafted guest can't keep changing the panel's question). false: not taken, for the host to refuse at once
+// rather than leave the guest waiting 30 s for an answer that can't come
+struct DoorAsk { int from; std::string stage; uint32_t at, no; };
+inline bool door_ask_take(std::deque<DoorAsk>& asks, int from, const std::string& stage, uint32_t now, uint32_t& made) {
+    const auto it = std::find_if(asks.begin(), asks.end(), [&](const DoorAsk& a) { return a.from == from; });
+    if (it == asks.end()) asks.push_back({from, stage, now, ++made});
+    else if (it->stage == stage) return true;  // (asked again: still waiting)
+    else if (now - it->at < 5000) return false;
+    else *it = DoorAsk{from, stage, now, ++made};  // (the panel shows the newest)
+    return true;
+}
 
 }  // namespace mods::coop::sync

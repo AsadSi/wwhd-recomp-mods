@@ -56,6 +56,8 @@ void whole_fields() {
     // as the sender sends them: taken
     put(change(0x04D, {0x51}));
     CHECK(g_save[0x04D] == 0x50 && g_save[0x04E] == kNone);
+    put(change(kInventory + 1, {0x77}));  // SAIL-1: the HD swift sail, bought by another player
+    CHECK(g_save[kInventory + 1] == 0x77);
     put(change(0x00E, {0x39, 0x3B, 0x28}));
     CHECK(g_save[0x00E] == 0x39 && g_save[0x00F] == 0x3B && g_save[0x010] == 0x28);
     put(change(0x625, {0x04}, {0x04}));  // a story bit

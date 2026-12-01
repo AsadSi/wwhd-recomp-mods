@@ -90,6 +90,8 @@ struct Link {
     int taken = 0;
     uint32_t token = 0;     // the host's random number for this link (its welcome): a goodbye carries it
     guard::Bucket shots[3]; // kFired, kBoatShot, kBombed taken from it (each makes an actor in every game)
+    guard::Bucket relay;    // host: the messages from it that are passed on to the other guests (but sounds, effects)
+    guard::Bucket relay_fx; //   and its sounds and effects passed on (each step's: more with Turbo held)
 };
 struct Player { bool on = false; std::string name; int tunic = 0; };
 
@@ -165,8 +167,16 @@ std::string player_line(int id) {
     return b;
 }
 
+std::string bye_packet(Link& l, const std::string& why = {}) {
+    return head(l, kControl, (uint8_t)g_me, 0) + std::string("\0\0\0\0", 4) + (char)kBye + std::string((const char*)&l.token, 4) + why;
+}
+
 void drop(int id, const char* why, Handler& h) {
     if (!g_link[id].on && !g_player[id].on) return;
+    // host: a guest dropped by a rule is told why (a goodbye with its link's number and the reason), not left to time out
+    Link& l = g_link[id];
+    if (g_role == Role::kHost && l.on && l.token && g_sock != kNoSocket && strcmp(why, "Connection lost") && strcmp(why, "left"))
+        for (int k = 0; k < 3; k++) raw(l.addr, bye_packet(l, why));
     g_link[id] = Link{};
     { std::lock_guard<std::mutex> lk(g_mu); g_player[id].on = false; }
     mods::trace("coop: player %d (%s) left: %s", id, g_player[id].name.c_str(), why);
@@ -268,10 +278,19 @@ void take(int li, const uint8_t* d, size_t n, Handler& h, uint32_t now) {
                 if (!l.shots[type == kFired ? 0 : type == kBoatShot ? 1 : 2].take(now, 4 * k, 6 * k)) continue;
             }
             if (g_role == Role::kHost && (type == kFired || type == kEffect || type == kBoatShot || type == kProgress || type == kSound || type == kPlayerHit || type == kBombed || type == kMonHit || type == kMonGone || type == kDoorMove || type == kRupees)) {  // passed on to the other guests
-                // (a guest sending more than another takes is the one dropped, not the slower one)
-                for (int i = 1; i < kMaxPlayers; i++)
-                    if (i != li && g_link[i].on && g_link[i].out.size() >= kMaxOut / 2) return drop(li, "sends more than the others take", h);
-                for (int i = 1; i < kMaxPlayers; i++) if (i != li && g_link[i].on) queue(g_link[i], type, origin, std::string((const char*)b, len));
+                // a guest is judged by what it sends itself: far more than play makes and it is dropped. Its sounds and
+                // effects (a batch each a step: many more with Turbo held, which runs the game uncapped) past their own
+                // budget are not passed on, and it is not dropped for them. A guest that does not take what it is sent
+                // is the slow one: while half its queue waits, it is spared the passed-on sounds and effects, and dropped
+                // only when the queue is full (queue())
+                const bool fx = type == kSound || type == kEffect;
+                if ((fx ? l.relay_fx : l.relay).take(now, 300, 600)) {
+                    for (int i = 1; i < kMaxPlayers; i++)
+                        if (i != li && g_link[i].on && !(fx && g_link[i].out.size() >= kMaxOut / 2))
+                            queue(g_link[i], type, origin, std::string((const char*)b, len));
+                } else if (!fx) {
+                    return drop(li, "sends more than the others take", h);
+                }
             }
             h.message(origin, type, b, len);
         }
@@ -408,7 +427,7 @@ bool start(Role r, const std::string& addr, int port, const std::string& my_name
 void stop(const char* why) {
     if (g_sock != kNoSocket) {
         for (Link& l : g_link)
-            if (l.on) for (int k = 0; k < 3; k++) raw(l.addr, head(l, kControl, (uint8_t)g_me, 0) + std::string("\0\0\0\0", 4) + (char)kBye + std::string((const char*)&l.token, 4));
+            if (l.on) for (int k = 0; k < 3; k++) raw(l.addr, bye_packet(l));
         close_socket(g_sock);
         mods::trace("coop: stopped%s%s", why ? ": " : "", why ? why : "");
     }
@@ -443,8 +462,10 @@ void receive(const sockaddr_in& from, const uint8_t* buf, size_t n, Handler& h, 
     const size_t dn = n - sizeof hd;
     if (hd.magic != kMagic) return;
     int li = link_of(from);
-    if (hd.kind == kRefuse) {  // only the host can refuse a guest, from its own address (else anyone could end a session)
-        if (g_role != Role::kGuest || li != 0) return;
+    // only the host can refuse a guest, from its own address, and only before its welcome (an address can be spoofed:
+    // after the welcome only a goodbye with the link's number ends the session)
+    if (hd.kind == kRefuse) {
+        if (g_role != Role::kGuest || li != 0 || g_me != 0) return;
         g_left_why = std::string((const char*)d, std::min<size_t>(dn, 200));
         mods::trace("coop: the host refused: %s", g_left_why.c_str());
         return;
@@ -452,13 +473,15 @@ void receive(const sockaddr_in& from, const uint8_t* buf, size_t n, Handler& h, 
     if (li < 0 && g_role == Role::kHost && hd.kind == kControl) hello(from, hd.proto, d, dn, h), li = link_of(from);
     if (li < 0 || hd.proto != kProto) return;
     Link& l = g_link[li];
+    if (hd.ack >= l.next) return;  // (an ack of a message never sent: not from the peer, whose acks are below next)
     l.heard = now, l.their_t = hd.t, l.their_t_at = now;
     if (hd.echo) l.ping = (int)(now - hd.echo - hd.held);
     while (!l.out.empty() && l.out.front().id <= hd.ack) l.out_bytes -= l.out.front().body.size(), l.out.pop_front();
     if (hd.kind == kControl) {
         // leaving (with the link's number from the welcome: a goodbye sent from a spoofed address without it is ignored)
         if (dn >= 9 && d[4] == kBye && !memcmp(d, "\0\0\0\0", 4) && l.token && !memcmp(d + 5, &l.token, 4)) {
-            if (g_role == Role::kGuest) g_left_why = "Host left";
+            if (g_role == Role::kGuest)  // (with a reason after the number: the host dropped this guest)
+                g_left_why = dn > 9 ? "The host dropped you: " + std::string((const char*)d + 9, std::min<size_t>(dn - 9, 200)) : "Host left";
             else drop(li, "left", h);
             return;
         }

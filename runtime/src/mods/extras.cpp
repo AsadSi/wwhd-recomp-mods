@@ -1577,9 +1577,12 @@ template <class T> T mix(T a, T b, float t) { return (T)(a + (b - a) * t); }
 float coop_t(float t) { return std::clamp(t, 0.f, 1 + 250.f / 33); }
 bool coop_place_ok(const float p[3]) { return mods::coop::guard::place_ok(p); }
 constexpr size_t kRecord = 2 + 12 + 2 + 2 + 1 + 4 + 2 + 4 + 4 + 4 + 4 + 4;  // a monster's record in kMonsters
+// (none when the host sent no ship state for 500 ms: it sends one each step while its ship is there, so its last one
+// is of a ship it no longer has, left behind or gone with a stage change, not one to make or follow here)
 bool coop_host_ship(V3& pos, int16_t& yaw, bool& sail) {
     std::string a, b;
     float t;
+    if (mods::coop::sync::host_state_age(mods::coop::sync::kShip) > 500) return false;
     if (!mods::coop::sync::host_state(mods::coop::sync::kShip, a, b, t) || a.size() < 15 || b.size() < 15) return false;
     Reader ra{a}, rb{b};
     float pa[3], pb[3];
@@ -1602,15 +1605,11 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
     coop_boat_shot(c, link);
     mods::coop::items::step(c);
     int monster_msgs[net::kMaxPlayers] = {};  // kMonHit and kMonGone taken from each player this step (each looks through the actors)
-    int spawns = 0;
-    std::vector<sync::WorldMsg> later;  // (kSpawn past 16 a step: the next step's)
-    for (size_t i = 0; settled && i < held.size(); i++) {
+    // (16 kSpawn a step at most: from the 17th on, everything is the next step's, in order)
+    const size_t step_end = settled ? sync::world_step_end(held, 16) : 0;
+    for (size_t i = 0; i < step_end; i++) {
         const sync::WorldMsg& m = held[i];
         Reader r{m.body};
-        if (m.type == net::kSpawn && ++spawns > 16) {
-            later.push_back(m);
-            continue;
-        }
         if ((m.type == net::kMonHit || m.type == net::kMonGone) &&
             (m.from < 0 || m.from >= net::kMaxPlayers || ++monster_msgs[m.from] > 64))
             continue;
@@ -1705,7 +1704,7 @@ void coop_world(Cpu* c, uint32_t link, bool settled, bool riding, double now) {
                 }
         }
     }
-    if (settled) held = std::move(later);
+    if (settled) held.erase(held.begin(), held.begin() + step_end);
     // the monsters: the host's out; a guest's put where the host's are (a guest's copies all go with its stage)
     static uint32_t last_link = 0;
     if (link != last_link && sync::guest()) g_coop.clear();
@@ -2805,7 +2804,12 @@ void step(Cpu* c) {
         // copy is: made beside this game's boat, which may be far from Link, it was gone again before its first put)
         const double host_away = follow ? std::hypot(hp.x - ldf32(link + kPos), hp.z - ldf32(link + kPos + 8)) : 0;
         const bool host_near = follow && host_away < 15000;
-        if (hull && (follow ? host_away > 20000 : riding && away > 20000)) {
+        // (and a guest's copy goes when the host, out on the sea, has had no ship for 3 s: the host's world has none there.
+        // A shorter gap, a late packet, only leaves it where it is; so does the host in her cabin, a stage of its own,
+        // where it sends none but the ship waits, and so does this Link on her deck)
+        const bool host_gone = mods::coop::sync::guest() && !follow && !deck && mods::coop::sync::host_in("sea") &&
+                               mods::coop::sync::host_state_age(mods::coop::sync::kShip) > 3000;
+        if (hull && (follow ? host_away > 20000 : host_gone || (riding && away > 20000))) {
             // with its children, which its delete leaves (Psail, its flag, the catapult Touseki, the wheel Kaji, the
             // door: their ids at +0x478..+0x498, decomp +0x2E8..+0x308): the sail and the catapult read the ship
             // through a static pointer every step and crashed with it gone; and our deck cannons
@@ -2814,7 +2818,9 @@ void step(Cpu* c) {
             for (Single& s : g_cannon)
                 if (s.actor(c)) guest_call(c, GC(0x025D57E4), {s.id}), s = Single{};
             g_bigship = Single{}, left_one = false;
-            trace(follow ? "extras: Big ship: the host's is far off: gone here until it is near" : "extras: Big ship left far behind: it waits for his next outing");
+            trace(follow ? "extras: Big ship: the host's is far off: gone here until it is near"
+                  : host_gone ? "extras: Big ship: the host's is gone: gone here too"
+                  : "extras: Big ship left far behind: it waits for his next outing");
         } else if (!hull) {
             const bool back = left_one && std::hypot(left_at.x - ldf32(link + kPos), left_at.z - ldf32(link + kPos + 8)) < 15000;
             static const double off = getenv("WWHD_BIGSHIP_OFF") ? atof(getenv("WWHD_BIGSHIP_OFF")) : 3500;  // (test aid)

@@ -190,7 +190,7 @@ struct Door { bool held = false, go = false; char stage[8]; uint32_t r[7]; doubl
 Door g_door;                                // guest
 uint32_t g_door_refused = 0;                // guest: when it was last refused (its exit asks again until it is moved)
 char g_door_refused_stage[8];               //   and where to
-struct Ask { int from; std::string stage; uint32_t at, no; };
+using Ask = DoorAsk;
 std::deque<Ask> g_asks;                     // host: who asks to go where, oldest first
 uint32_t g_asks_made = 0;
 std::string g_ask_text;                     // host: the panel's question (g_mu)
@@ -352,15 +352,13 @@ struct Handler : net::Handler {
             memcpy(g_cut.stage, d, 8);
             return;
         }
-        if (type == net::kDoorAsk && n >= 8 && host()) {  // (one each, its newest: into a stage the game has, every 5 s at most)
-            static uint32_t last[net::kMaxPlayers];
+        if (type == net::kDoorAsk && n >= 8 && host()) {  // (one each, its newest, into a stage the game has: door_ask_take)
             const std::string st((const char*)d, 8);
-            const uint32_t now = net::now_ms();
-            if (from <= 0 || from >= net::kMaxPlayers || !guard::stage_known(st.data()) || (last[from] && now - last[from] < 5000)) return;
-            last[from] = now | 1;
-            const auto it = std::find_if(g_asks.begin(), g_asks.end(), [&](const Ask& a) { return a.from == from; });
-            if (it == g_asks.end()) g_asks.push_back({from, st, now, ++g_asks_made});
-            else if (it->stage != st) *it = Ask{from, st, now, ++g_asks_made};  // (the panel shows the newest)
+            if (from <= 0 || from >= net::kMaxPlayers || !guard::stage_known(st.data())) return;
+            if (!door_ask_take(g_asks, from, st, net::now_ms(), g_asks_made)) {
+                net::send(from, net::kDoorAnswer, st + (char)0);  // (too soon after its last change: turned back now)
+                mods::trace("coop: player %d not let into %.8s (asked again too soon)", from, st.c_str());
+            }
             return;
         }
         if (type == net::kDoorAnswer && n >= 9 && g_door.held && !memcmp(d, g_door.stage, 8)) {
@@ -575,6 +573,16 @@ std::vector<WorldMsg> take_world() {
 }
 
 bool host_state(Kind k, std::string& a, std::string& b, float& t) { return state_of(0, k, a, b, t); }
+
+bool host_in(const char* stage) {
+    const auto& q = g_remote[0].poses;
+    return !q.empty() && !strncmp(q.back().second.stage, stage, 8);
+}
+
+int32_t host_state_age(Kind k) {
+    if (k >= kKinds || g_state[0][k].empty()) return INT32_MAX;
+    return (int32_t)(g_remote[0].clock.shown(net::now_ms()) - g_state[0][k].back().first);
+}
 
 int owner(const char stage[8], int room) {
     for (const Area& a : g_owners) if (!memcmp(a.stage, stage, 8) && a.room == room) return a.owner;

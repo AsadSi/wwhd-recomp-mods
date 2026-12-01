@@ -6,7 +6,7 @@
 # (build/try/<case>-host-*.txt, <case>-guest-*.txt). The guest plays a copy of save/ (build/try/save-guest), which
 # its saves would go to (none do: a guest's are blocked), starting GUEST_AFTER seconds (10) after the one before, and takes no keyboard
 # (WWHD_NO_HOST_INPUT; GUEST_KEYS=1: it does, whichever window is in front gets the keys): its pad file drives
-# it (HOST_ENV, GUEST_ENV: more variables for each). A screenshot of both at once: touch build/try/shot-host.now build/try/shot-guest.now. Stop: tools/duo.sh stop. A guest again (rejoin): tools/duo.sh guest <2..4>.
+# it (HOST_ENV, GUEST_ENV: more variables for each). A screenshot of both at once: touch build/try/shot-host.now build/try/shot-guest.now. Stop: tools/duo.sh stop. A guest again (rejoin): tools/duo.sh guest <2..4> (5: a fifth, to be refused).
 # CHAOS=<profile> [CHAOS_SEED=n]: the guests reach the host through a bad network (tools/chaos: lan good_wifi bad_wifi mobile_tether transatlantic hell; its log
 # build/try/chaos.jsonl, its ports build/try/chaos.json). Change it live: python3 -I tools/chaos/chaos.py call --rpc-port <rpc> set_profile '{"profile":"hell"}'.
 set -u
@@ -24,9 +24,10 @@ start_guest() {
   TAG=$G SECOND=1 SAVE="$ROOT/build/try/save-$G" MORE="WWHD_COOP=join:127.0.0.1:$JOIN WWHD_COOP_NAME=Guest$K $([ -n "${GUEST_KEYS:-}" ] || echo WWHD_NO_HOST_INPUT=1) ${GUEST_ENV:-}" \
     tools/try.sh "$CASE" > "build/try/duo-$G.log" 2>&1 &
 }
-# tools/duo.sh guest <n> [case] [port]: guest n (2..4) again beside a running host (after it was stopped: a rejoin),
+# tools/duo.sh guest <n> [case] [port]: guest n (2..4, or 5 to try a fifth) again beside a running host (after it was stopped: a rejoin),
 # through the bad network if one is on
 if [ "${1:-}" = guest ]; then
+  case ${2:-2} in 2|3|4|5) ;; *) echo "tools/duo.sh guest <2..5> [case] [port]"; exit 2 ;; esac
   cd "$ROOT"; CASE=${3:-coop} JOIN=${4:-7777}
   [ -f build/try/chaos.json ] && JOIN=$(python3 -c 'import json; print(json.load(open("build/try/chaos.json"))["listen"])')
   start_guest "${2:-2}"; exit 0

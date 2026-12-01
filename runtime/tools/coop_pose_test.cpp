@@ -93,21 +93,53 @@ int main() {
         a = sample(), a.trail_top = f;  // (the trail dropped, the pose kept)
         CHECK(round_trip(a, q) && q.trail == 0 && q.trail_pts.empty());
     }
-    // #8: the sword trail's fields outside the game's ranges: the trail dropped, the pose kept
+    // #8: the sword trail's fields outside the game's ranges: the trail dropped, the pose kept. Review pose F1: the index
+    // is 10 x the swing's frame (0x95 for a jump cut's landing) into a 0x300-entry buffer, the count at most 58
     {
-        const int32_t idx[] = {-1, kTrailMax + 1, 1 << 30};
+        const int32_t idx[] = {-1, kTrailIdxMax, 1 << 30};
         for (int32_t v : idx) {
             Pose a = sample();
             a.trail_idx = v;
             CHECK(round_trip(a, q) && q.trail == 0 && !trail_ok(q) && q.models.size() == 2);
         }
+        const int32_t real_idx[] = {0, 61, 0x95, 300, kTrailIdxMax - 1};  // (a slash past frame 6, a jump cut's landing)
+        for (int32_t v : real_idx) {
+            Pose a = sample();
+            a.trail_idx = v;
+            CHECK(round_trip(a, q) && q.trail == 20 && q.trail_idx == v && trail_ok(q));
+        }
         Pose a = sample();
-        a.trail = kTrailMax + 1;
+        a.trail = kTrailCountMax + 1;  // (draw would read point 60, past the 60 of each)
+        CHECK(round_trip(a, q) && q.trail == 0);
+        a = sample(), a.trail = 60;
         CHECK(round_trip(a, q) && q.trail == 0);
         a = sample(), a.trail_color = kTrailColors;
         CHECK(round_trip(a, q) && q.trail == 0);
-        a = sample(), a.trail_idx = kTrailMax, a.trail = kTrailMax, a.trail_color = kTrailColors - 1;
+        a = sample(), a.trail_idx = kTrailIdxMax - 1, a.trail = kTrailCountMax, a.trail_color = kTrailColors - 1;
         CHECK(round_trip(a, q) && trail_ok(q));
+    }
+    // a puppet's held copies past kMaxHeldPerPuppet: one it does not hold now goes, a copy not made
+    // first, then the one wanted least lately; never one in its pose
+    {
+        Pose now = sample();  // (holds file 0x21)
+        std::vector<Held> held;
+        for (int h = 0; h < kMaxHeldPerPuppet; h++) held.push_back({(uint16_t)(0x20 + h), 100u + h, 200u + h, 50u - h});
+        CHECK(held_to_free(held, now) == kMaxHeldPerPuppet - 1);  // (the least lately wanted)
+        held[3].model = 0, held[3].heap = 0;
+        CHECK(held_to_free(held, now) == 3);  // (not made)
+        held[1].model = 0, held[1].used = 0;
+        CHECK(held_to_free(held, now) == 3);  // (file 0x21: held now)
+        now.models.clear();
+        CHECK(held_to_free(held, now) == 1);
+        for (int h = 0; h < kMaxHeldPerPuppet; h++) {
+            Model m;
+            m.k = kHeld, m.file = held[h].file;
+            now.models.push_back(m);
+        }
+        CHECK(held_to_free(held, now) == -1);  // (all held now: none goes)
+        now.models[2].k = 0;  // (Link's own model k 0 is not a held one)
+        CHECK(held_to_free(held, now) == 2);
+        CHECK(held_to_free({}, now) == -1);
     }
     // more models than a pose may have
     {

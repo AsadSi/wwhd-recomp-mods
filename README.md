@@ -39,12 +39,14 @@ no encryption, so play over Tailscale (or another VPN) rather than forwarding a 
 - **Online co-op 1.0:** one player hosts their Quest Log and up to three friends join it: the story, chests,
   items, rupees, sea events and monsters are shared, you see and hear the others where they are, and voice chat
   is there if you switch it on. Play over Tailscale (or another VPN): co-op has no login and no encryption.
-- **The other players on the sea chart:** on the GamePad's MAP page (L switches), where they are and the way they
-  face, each in their tunic colour.
+- **The other players on the sea chart:** on the GamePad's MAP page, where they are and the way they face, each in
+  their tunic colour. Show the GamePad screen (Display: its own window or picture-in-picture) and press the game's
+  L button; the MAP page is there once you have the Pirate's Charm (early in the story).
 - **Hardened against a hostile player:** a second security review of everything another player can send, with
   fixes and tests, and the network code fuzzed.
 - Tested on macOS only, as two to four copies on one Mac with the real game (`tools/coop-smoke.sh`); co-op on
-  Windows, Linux and Android is untested for 1.0.
+  Windows, Linux and Android is untested for 1.0, and so is play between two computers. Every check passed on the
+  final build; how the others sit on the sea's waves was only looked at in a few screenshots.
 
 ### v0.2.11
 

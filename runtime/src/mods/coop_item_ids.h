@@ -17,7 +17,7 @@ inline bool item_ok(uint16_t off, uint8_t v) {
     if (off >= kInventory && off < kInventory + kInventorySlots) {
         switch (off - kInventory) {
         case 0: return v == 0x20;                                   // telescope
-        case 1: return v == 0x78;                                   // sail (the HD swift sail: the sender logs an id missing here)
+        case 1: return v == 0x78 || v == 0x77;                      // sail; the HD swift sail (item_func_swift_sail writes 0x77)
         case 2: return v == 0x22;                                   // Wind Waker
         case 3: return v == 0x25;                                   // grappling hook
         case 4: return v == 0x24;                                   // spoils bag

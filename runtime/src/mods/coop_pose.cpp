@@ -50,7 +50,6 @@ struct LinkModel { uint32_t model, data, flags, diff; uint32_t twin[kPuppets]; }
 std::vector<LinkModel> g_models;  // Link's, in the order createHeap made them
 struct Made { uint16_t file; uint32_t diff; };
 std::map<uint32_t, Made> g_link_files;  // Link's models by initModel: their files
-struct Held { uint16_t file; uint32_t model, heap; };
 std::vector<Held> g_held[kPuppets];  // each puppet's copies of what its player held
 std::unordered_map<uint32_t, int> g_wearer;  // Link's models (-1) and the puppets' copies (their slot): whose tunic
 bool g_in_heap = false;
@@ -218,13 +217,28 @@ void load_ghost(const char* spec) {
 
 // puppet i's copy of a held model: made from its file of Link's archive (dComIfG_getObjectRes, 026066C4, as initModel
 // asks; the boat's archive for kShipFile) the first time, on a solid heap of its own from the game heap (a file that
-// makes none is not tried again)
+// makes none is not tried again while it is kept). At most kMaxHeldPerPuppet at once (each copy is a heap of the game's:
+// a peer can't make more): past that, one it does not hold now is given back (held_to_free), at most one a step, as the
+// game deletes an actor's heap between draws (from the 9th file a stage on, its items went unseen)
+static uint32_t g_held_step;  // steps, for Held::used
 void make_held(Cpu* c, int i, const Model& m) {
-    for (const Held& h : g_held[i]) if (h.file == m.file) return;
-    if (g_held[i].size() >= (size_t)kMaxHeldPerPuppet) {  // (each copy is a heap of the game's: a peer can't make more)
-        static bool told[kPuppets];
-        if (!told[i]) told[i] = true, trace("coop: puppet %d holds %d models already: file %u not made", i, kMaxHeldPerPuppet, m.file);
-        return;
+    for (Held& h : g_held[i])
+        if (h.file == m.file) return void(h.used = g_held_step);
+    if (g_held[i].size() >= (size_t)kMaxHeldPerPuppet) {
+        static uint32_t freed[kPuppets];  // the step puppet i last gave one back
+        const int f = freed[i] != g_held_step ? held_to_free(g_held[i], g_puppet[i].pose) : -1;
+        if (f < 0) {
+            static bool told[kPuppets];
+            if (!told[i]) told[i] = true, trace("coop: puppet %d holds %d models already: file %u not made yet", i, kMaxHeldPerPuppet, m.file);
+            return;
+        }
+        const Held h = g_held[i][f];
+        if (h.heap) guest_call(c, GC(0x025E3868), {h.heap});  // mDoExt_destroySolidHeap
+        if (h.model) g_wearer.erase(h.model);
+        g_held[i].erase(g_held[i].begin() + f);
+        freed[i] = g_held_step;
+        static int said[kPuppets];
+        if (said[i]++ < 20) trace("coop: puppet %d gives back its copy of file %u", i, h.file);
     }
     static const uint32_t arc = [] {  // "Link", as initModel passes it (the text, then the string class's vtable); "Ship"
         const uint32_t b = mem::host_alloc(16);
@@ -243,7 +257,7 @@ void make_held(Cpu* c, int i, const Model& m) {
         guest_call(c, GC(0x025E3678), {heap});  // mDoExt_adjustSolidHeap
         if (!model) guest_call(c, GC(0x025E3868), {heap}), heap = 0;
     }
-    g_held[i].push_back({m.file, model, heap});
+    g_held[i].push_back({m.file, model, heap, g_held_step});
     if (model) g_wearer[model] = i;
     trace("coop: puppet %d holds file %u: %s", i, m.file, model ? "its copy made" : "no copy");
 }
@@ -1001,6 +1015,7 @@ void step(Cpu* c, uint32_t link, bool on) {
             trace("coop: ghost step %zu at %.0f %.0f %.0f, %zu models, %s", g_ghost_at, at[0], at[1], at[2], p.models.size(),
                   here ? "shown" : "another stage");
     }
+    g_held_step++;
     for (int i = 0; i < kPuppets; i++) {
         const Puppet& u = g_puppet[i];
         if (!u.shown) continue;
@@ -1091,7 +1106,10 @@ extern "C" void f_025E2E5C_orig(Cpu* c);
 static uint32_t g_link_drawing = 0;
 static uint64_t g_entered[kPuppets];  // models entered this draw, by bit k
 static uint32_t g_held_entered[kPuppets];  // held copies entered this draw, by their place in g_held
-static int32_t g_bomb_file = -1;  // the bomb's model file in Link's archive, as this game's own bomb drew (-1: not yet)
+// the bomb's model file in Link's archive (-1: not yet): learnt as Link's createHeap fetches it for his bomb brk
+// (hook_026066C4), so before any puppet draws (it was learnt only once this game drew a bomb of its own);
+// this game's own bomb drawn sets it too
+static int32_t g_bomb_file = -1;
 static void enter(Cpu* c, uint32_t link, int i, const Model& m) {
     const Puppet& u = g_puppet[i];
     uint32_t twin = 0;
@@ -1117,7 +1135,7 @@ static void enter(Cpu* c, uint32_t link, int i, const Model& m) {
     // a bomb's fuse warning (its red): Link's bomb brk (+0x44D4, on the bomb's model data, which its copies share) at the
     // frame that player's bomb drew with, as daBomb_c::draw_norm (020C4398) sets it (mDoExt_brkAnm::entry 025E83FC)
     // (only on the bomb's own model data: on another's, the bomb's material binding would stay on it, which this game's
-    // Link shares; known once this game drew a bomb of its own)
+    // Link shares; known from Link's createHeap)
     if (m.k == kHeld && m.brk >= 0 && m.file == g_bomb_file) {
         const uint32_t r3 = c->r[3];
         c->f[1].ps0 = m.brk;
@@ -1391,11 +1409,14 @@ extern "C" void hook_025D4654(Cpu* c) {  // fopAc_Draw(actor)
     if (item) item_lines(a, item, n_was);
 }
 // dComIfG_getObjectRes(res control, archive name (a string object: its text first), file): Link's archive's files, and
-// his boat's (the King of Red Lions, "Ship": kShipFile on)
+// his boat's (the King of Red Lions, "Ship": kShipFile on). Link's createHeap asks for the bomb's model data (BDL_BOMB,
+// returning to 023D5BF0) and puts his bomb brk (+0x44D4) on it: that file is the bomb's
 extern "C" void f_026066C4_orig(Cpu* c);
 extern "C" void hook_026066C4(Cpu* c) {
     const uint32_t text = ld32(c->r[4]), file = c->r[5];
     const bool link = text && !memcmp(mem::ptr(text), "Link", 5), ship = text && !memcmp(mem::ptr(text), "Ship", 5);
+    const bool bomb = g_in_heap && link && c->lr == GC(0x023D5BF0);
     f_026066C4_orig(c);
+    if (bomb && c->r[3] && g_bomb_file != (int32_t)file) g_bomb_file = (int32_t)file, mods::trace("coop: the bomb is file %u", file);
     if ((link || ship) && c->r[3]) g_link_res[c->r[3]] = (uint16_t)(file | (ship ? kShipFile : 0));
 }

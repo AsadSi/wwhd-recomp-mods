@@ -39,8 +39,24 @@ void pack(const Pose& p, std::string& out) {
 }
 
 bool trail_ok(const Pose& p) {
-    return p.trail > 0 && p.trail <= kTrailMax && p.trail_idx >= 0 && p.trail_idx <= kTrailMax && p.trail_color >= 0 &&
+    // (only the count and colour are read by the trail's draw; the index is read only by copySwBlur, which a puppet's
+    // trail never runs, and is kept within the buffer it indexes all the same)
+    return p.trail > 0 && p.trail <= kTrailCountMax && p.trail_idx >= 0 && p.trail_idx < kTrailIdxMax && p.trail_color >= 0 &&
            p.trail_color < kTrailColors && std::isfinite(p.trail_top) && p.trail_pts.size() == kTrailPts;
+}
+
+int held_to_free(const std::vector<Held>& held, const Pose& now) {
+    int best = -1;
+    for (size_t h = 0; h < held.size(); h++) {
+        bool holds = false;
+        for (const Model& m : now.models) holds |= m.k == kHeld && m.file == held[h].file;
+        if (holds) continue;
+        // (a copy not made before one made, then the older want)
+        if (best < 0 || (!held[h].model && held[best].model) ||
+            (!held[h].model == !held[best].model && held[h].used < held[best].used))
+            best = (int)h;
+    }
+    return best;
 }
 
 bool unpack(const uint8_t* d, size_t n, Pose& p, size_t* used) {

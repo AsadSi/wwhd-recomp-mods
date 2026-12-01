@@ -13,11 +13,13 @@ namespace mods::coop {
 
 constexpr int kPuppets = 3;  // up to three other players
 // what a peer's pose may hold (unpack refuses more): models (Link's own, at most 64, and what he holds), each puppet's
-// copies of held models, the sword trail's points (60 base and 60 tip, x, y, z) and its fields' ranges as the game's
-// daPy_swBlur_c has them (60 points; colour 0 normal, 1 elixir soup, 2 parry)
-constexpr int kMaxPoseModels = 96, kMaxHeldPerPuppet = 8;
+// copies of held models at once (more given back, see held_to_free), the sword trail's points (60 base and 60 tip, x, y, z) and its fields' ranges as the game's
+// daPy_swBlur_c has them: its count at most 58 (copySwBlur caps it there; draw reads point count + 1 of the 60), its
+// index into the swing's position buffer below 0x300 (initSwBlur/copySwBlur set 10 x the animation frame, 0x95 for a
+// jump cut's landing), colour 0 normal, 1 elixir soup, 2 parry
+constexpr int kMaxPoseModels = 96, kMaxHeldPerPuppet = 16;
 constexpr uint32_t kTrailPts = 2 * 60 * 3;
-constexpr int32_t kTrailMax = 60, kTrailColors = 3;
+constexpr int32_t kTrailCountMax = 58, kTrailIdxMax = 0x300, kTrailColors = 3;
 constexpr float kMaxPlace = 1e6f;  // a pose's place, at most this far from the middle on each axis
 
 struct Joint { int16_t q[4], t[3]; uint8_t s; };  // rotation (x32767), translation (x8), uniform scale (x64)
@@ -38,7 +40,7 @@ struct Pose {
     int16_t yaw = 0;
     uint16_t proc = 0, equip = 0;
     std::vector<Model> models;
-    // the sword's trail (daPy_swBlur_c, Link +0x73EC) while it shows: its fade, index, colour, top rate, then 60 base
+    // the sword's trail (daPy_swBlur_c, Link +0x73EC) while it shows: its count, index, colour, top rate, then 60 base
     // and 60 tip points relative to his place and heading (x4)
     int32_t trail = 0, trail_idx = 0, trail_color = 0;
     float trail_top = 0;
@@ -64,6 +66,14 @@ constexpr float kSeaDyMax = 1000;  // unpack refuses a sea_dy past this (the sen
 void pack(const Pose& p, std::string& out);
 bool unpack(const uint8_t* d, size_t n, Pose& p, size_t* used = nullptr);
 bool trail_ok(const Pose& p);  // its sword trail's fields in the game's ranges (the sender checks its own too)
+
+// a puppet's copy of a model its player held (coop_pose.cpp): its file, the model and its heap (0: not made), and the
+// step it was last wanted
+struct Held { uint16_t file = 0; uint32_t model = 0, heap = 0, used = 0; };
+// which of a puppet's held copies to give back when it has kMaxHeldPerPuppet and wants another (the cap
+// is not for a whole stage): never one its pose holds now; one not made first, then the one wanted least lately; -1 if
+// none may go
+int held_to_free(const std::vector<Held>& held, const Pose& now);
 
 // a pose between two, t 0..1: the place, the heading the short way, each joint of the models both have, and sea_dy
 // when both are on the sea
