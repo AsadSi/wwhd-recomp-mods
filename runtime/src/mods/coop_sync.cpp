@@ -47,7 +47,7 @@ namespace {
 
 const uint32_t kPlay = GD(0x1046F0B0), kStage = kPlay + 0x5134;
 constexpr uint32_t kPos = 0x314, kRoom = 0x326, kAngleY = 0x32A;
-constexpr uint32_t kCurProc = 0x65F0, kModeFlg = 0x6A70, kModeSwim = 0x40000;  // daPy_lk_c mCurProc, mModeFlg (ModeFlg_SWIM)
+constexpr uint32_t kCurProc = 0x65F0, kModeFlg = 0x6A70, kModeSwim = 0x40000, kModeInShip = 0x2000;  // daPy_lk_c mCurProc, mModeFlg (ModeFlg_SWIM, ModeFlg_IN_SHIP)
 constexpr float kSeaDySend = 300, kSeaFixMax = 600, kSeaEase = 0.1f;  // (on the sea, below)
 constexpr int32_t kBehind = 60, kReach = 250, kStale = 500;  // (kBehind: a pose every 33 ms, and some to spare for a late one)  // a player with no pose for kStale is loading or away
 constexpr size_t kChunk = 1000;
@@ -695,12 +695,15 @@ void step(Cpu* c, uint32_t link, uint32_t hull, bool aboard) {
             me.yaw = (int16_t)(me.yaw - (int16_t)ld16(hull + kAngleY)), me.flags |= 1;
         }
         // on the sea's surface: riding the boat (daPy_lk_c procedures SHIP_READY..SHIP_RESTART but SHIP_GET_OFF, as
-        // extras.cpp's riding; its models go with his pose) or swimming (mModeFlg ModeFlg_SWIM), where this game's sea
-        // is: his height above its waves goes with the pose (kOnSea), for the others to show him on theirs. Within 300
-        // of the waves only (a pond or a pool up on an island is no sea); the craft in tow and Tetra's ship's deck are
-        // already in her frame, which floats on each game's own sea
+        // extras.cpp's riding; its models go with his pose), or using an item in it, the Wind Waker among them
+        // (procTact_init -> initShipRideUseItem 023E2E18 sets ModeFlg_IN_SHIP; without it a player conducting in his
+        // boat was shown at his own game's height, above the others' waves), or swimming (mModeFlg ModeFlg_SWIM), where
+        // this game's sea is: his height above its waves goes with the pose (kOnSea), for the others to show him on
+        // theirs. Within 300 of the waves only (a pond or a pool up on an island is no sea); the craft in tow and
+        // Tetra's ship's deck are already in her frame, which floats on each game's own sea
         const uint32_t proc = ld32(link + kCurProc);
-        const bool riding = proc >= 0x86 && proc <= 0x91 && proc != 0x90, swimming = ld32(link + kModeFlg) & kModeSwim;
+        const bool riding = (proc >= 0x86 && proc <= 0x91 && proc != 0x90) || (ld32(link + kModeFlg) & kModeInShip),
+                   swimming = ld32(link + kModeFlg) & kModeSwim;
         static bool was_on_sea = false;
         if (float h; !on_deck && (riding || swimming) && sea_at(c, me.pos[0], me.pos[2], h) && std::fabs(me.pos[1] - h) < kSeaDySend)
             me.flags |= kOnSea, me.sea_dy = me.pos[1] - h;
