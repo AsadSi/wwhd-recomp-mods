@@ -6,9 +6,11 @@
 # and compiled on the player's machine by the installer. tools/release/guard.py fails the job if
 # an artifact contains game code, game files, saves, shader caches or key-like strings.
 #
-# Triggers: pushing a tag v* publishes a release. "Run workflow" (workflow_dispatch) builds and
-# checks the same artifacts without publishing (dry run); with dry_run unchecked on a v* tag it
-# publishes too.
+# Triggers: pushing a tag v* publishes a release. "Run workflow" with draft=v1.0.0 makes a draft release
+# instead (no tag until it is published by hand on GitHub). Pushing a branch release/** is a dry run (builds
+# and checks the artifacts, never publishes). "Run workflow" (workflow_dispatch) builds and checks
+# the same artifacts without publishing (dry run); with dry_run unchecked on a v* tag it publishes
+# too.
 #
 # Toolchains: tools/installer/toolchains.json pins the exact compilers. The Windows and Linux
 # runtimes are built with the same pinned llvm-mingw / zig the installer downloads for players,
@@ -18,12 +20,17 @@ name: release
 on:
   push:
     tags: ["v*"]
+    branches: ["release/**"]
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Dry run: build and check the artifacts, do not publish"
         type: boolean
         default: true
+      draft:
+        description: "A draft release of this version (e.g. v1.0.0): built from the chosen branch, its tag made only when the draft is published by hand"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -42,11 +49,20 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       publish: ${{ steps.v.outputs.publish }}
+      draft: ${{ steps.v.outputs.draft }}
     steps:
       - id: v
+        env:
+          DRAFT: ${{ inputs.draft }}
         run: |
+          if [[ -n "$DRAFT" && ! "$DRAFT" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "draft must be a version such as v1.0.0, not '$DRAFT'"; exit 1
+          fi
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$DRAFT" ]]; then
+            echo "version=$DRAFT" >> "$GITHUB_OUTPUT"
           else
             echo "version=dryrun-${GITHUB_SHA::8}" >> "$GITHUB_OUTPUT"
           fi
@@ -499,6 +515,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PUBLISH: ${{ needs.version.outputs.publish }}
+      DRAFT: ${{ needs.version.outputs.draft }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -530,11 +547,18 @@ jobs:
           gh release create "$VERSION" dist/*.zip dist/*.AppImage dist/SHA256SUMS.txt --title "$VERSION" --notes-file dist/notes.md \
             --verify-tag
 
+      # a draft: seen only by the repository's maintainers until one publishes it on GitHub (which makes its tag)
+      - name: Draft GitHub Release
+        if: env.PUBLISH != 'true' && env.DRAFT != ''
+        run: |
+          gh release create "$DRAFT" dist/*.zip dist/*.AppImage dist/SHA256SUMS.txt --title "$DRAFT" --notes-file dist/notes.md \
+            --draft --target "$GITHUB_SHA"
+
   # Published releases: append the VirusTotal links and counts to the release notes and attach vt-report.json.
   # Runs after both publish and the scan; any failure only leaves the release without the section.
   vt-notes:
     needs: [version, virustotal, publish]
-    if: needs.version.outputs.publish == 'true'
+    if: needs.version.outputs.publish == 'true' || needs.version.outputs.draft != ''
     runs-on: ubuntu-24.04
     continue-on-error: true
     permissions:

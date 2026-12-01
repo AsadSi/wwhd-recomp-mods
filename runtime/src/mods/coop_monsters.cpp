@@ -25,6 +25,7 @@
 #include "coop_sync.h"
 #include "guest_addr.h"
 #include "mods.h"
+#include "probe.h"
 #include "runtime.h"
 
 namespace mods::coop::monsters {
@@ -35,6 +36,10 @@ constexpr uint32_t kProcName = 0x08, kSetId = 0x2D8, kGroup = 0x2DA, kHomeRoom =
 constexpr uint8_t kEnemy = 2;  // fopAc_ENEMY_e, the actor's group (fopAc_Create: its profile's +0x2C)
 constexpr size_t kRecord = 4 + 12 + 2 + 2 + 1, kMost = 40;
 constexpr int kKill = 127;  // a hit to put in: killed by another player (as much as its health)
+// the killed kept at most (the oldest forgotten first): the host's kDead (11 bytes each) stays under net::kMaxBody, and
+// every look through them (each placed monster each step) is bounded
+constexpr size_t kMaxDead = 700;
+static_assert(kMaxDead * 11 <= net::kMaxBody, "kDead must fit one message");
 const uint32_t kPlay = GD(0x1046F0B0), kStage = kPlay + 0x5134, kActorQueue = GD(0x101F3328);
 // dCcS (play +0x26A4, cCcS::Set 0200E240): the colliders taking hits this step at +0x400, their count at +0x2804. A
 // collider (dCcD_GObjInf, as the GameCube's): TG hit flags +0x1C and +0x98, the blow +0x20, its hitter's id and actor
@@ -80,6 +85,7 @@ void add_dead(const char* st, int room, uint16_t set) {
     if (is_dead(st, room, set)) return;
     Dead d{{}, (int8_t)room, set, net::now_ms()};
     memcpy(d.stage, st, 8);
+    if (g_dead.size() >= kMaxDead) g_dead.erase(g_dead.begin());
     g_dead.push_back(d);
 }
 void gone(uint32_t k, int room, uint16_t set) {
@@ -115,7 +121,7 @@ bool dropless(uint32_t a) { return net::role() != net::Role::kOff && g_dropless.
 
 void dead_from(const uint8_t* d, size_t n) {
     g_dead.clear();
-    for (size_t o = 0; o + 11 <= n; o += 11) {
+    for (size_t o = 0; o + 11 <= n && g_dead.size() < kMaxDead; o += 11) {
         uint16_t set;
         memcpy(&set, d + o + 9, 2);
         add_dead((const char*)d + o, (int8_t)d[o + 8], set);
@@ -171,6 +177,27 @@ void step(Cpu* c, uint32_t link) {
     if (memcmp(g_stage, stage(), 8))
         memcpy(g_stage, stage(), 8), g_copies.clear(), g_mine.clear(), g_hits.clear(), g_body.clear(), g_dropless.clear();
     const int me = net::my_id();
+    // test aid (tools/coop-smoke.sh): the probe's knob "to_monster" set, Link is put 70 from the nearest placed monster
+    // with health left, between it and where he stood (a sword swing or spin attack then reaches it)
+    if (static const uint32_t knob = probe::knob("to_monster"); ld32(knob)) {
+        st32(knob, 0);
+        const float lx = f32(link + kPos), ly = f32(link + kPos + 4), lz = f32(link + kPos + 8);
+        uint32_t best = 0;
+        float bd = 1e30f, bs = 1e30f;
+        each_monster([&](uint32_t a) {  // (one on Link's level first: one flying over a ledge is no place to stand)
+            const float d = std::hypot(f32(a + kPos) - lx, f32(a + kPos + 8) - lz);
+            const float score = d + (std::fabs(f32(a + kPos + 4) - ly) > 150 ? 1e6f : 0);
+            if ((int8_t)ld8(a + kHealth) > 0 && score < bs) bs = score, bd = d, best = a;
+        });
+        if (best) {
+            const float mx = f32(best + kPos), mz = f32(best + kPos + 8), k = bd > 1 ? 70 / bd : 0;
+            const float p[3] = {mx + (lx - mx) * k, f32(best + kPos + 4), mz + (lz - mz) * k};
+            for (int i = 0; i < 3; i++) st32(link + kPos + 4 * i, bits(p[i])), st32(link + kOldPos + 4 * i, bits(p[i]));
+            trace("coop: (test) Link put beside monster %08X (set %u, %.0f away)", key(best), ld16(best + kSetId), bd);
+        } else {
+            trace("coop: (test) no monster here to go to");
+        }
+    }
     // ours out: key, place, heading, body heading, health; one killed (its health gone as it went) from everyone
     std::string out(stage(), 8);
     std::unordered_map<uint32_t, Mine> mine;
@@ -265,7 +292,9 @@ void step(Cpu* c, uint32_t link) {
 
 void message(Cpu* c, net::Msg type, const std::string& b) {
     if (net::role() == net::Role::kOff || b.size() < 12) return;
-    if (type == net::kMonGone && b.size() >= 15) {  // (in any stage: dead while anyone is there)
+    // (dead while anyone is in its stage: on the host a stage someone is in; a guest keeps its own stage's, the host's kDead
+    // tells it the rest)
+    if (type == net::kMonGone && b.size() >= 15 && (sync::host() ? sync::anyone_in(b.data()) : !memcmp(b.data(), stage(), 8))) {
         uint16_t set;
         memcpy(&set, b.data() + 13, 2);
         add_dead(b.data(), (int8_t)b[12], set);
@@ -284,7 +313,7 @@ void message(Cpu* c, net::Msg type, const std::string& b) {
         die(a, k);
         trace("coop: monster %08X killed by another player: dies here", k);
     } else if (type == net::kMonHit && b.size() >= 13 && ours) {
-        if (Hit& h = g_hits[k]; h.dmg != kKill) h.dmg += (uint8_t)b[12], h.steps = 0;
+        if (Hit& h = g_hits[k]; h.dmg != kKill) h.dmg = std::min(h.dmg + (uint8_t)b[12], kKill - 1), h.steps = 0;  // (a hit, not a kill)
     }
 }
 

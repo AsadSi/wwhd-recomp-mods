@@ -6,6 +6,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace mods::coop::voice {
 
@@ -14,6 +15,6 @@ void step(bool on, bool live);
 // another player's frames (the kVoice state); `at` their puppet's place here, null when it is not shown here. Out: the
 // frames played
 int received(int from, const uint8_t* d, size_t n, const float* at);
-const char* status();  // for the menu: "Voice chat: on", "Microphone: not allowed (...)"
+std::string status();  // (a copy: any thread)  // for the menu: "Voice chat: on", "Microphone: not allowed (...)"
 
 }  // namespace mods::coop::voice

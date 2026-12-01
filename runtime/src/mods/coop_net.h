@@ -3,6 +3,7 @@
 // and the host's ship go unreliably at 30 Hz (each game step) and are shown 60 ms behind, between the two snapshots
 // around that time.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -11,16 +12,19 @@ struct Cpu;
 namespace mods::coop::net {
 
 constexpr int kProto = 3, kPort = 7777, kMaxPlayers = 4;
+// a player's name, at most this many bytes (cut at a whole UTF-8 character); a reliable message's body, at most this
+// many (a bigger one is refused when queued: it would not fit the other side's receive buffer)
+constexpr size_t kMaxName = 32, kMaxBody = 8000;
 
 // the reliable messages (the game's side reads them through on_message)
 enum Msg : uint8_t {
     kHello = 1,   // guest -> host: {u16 proto, u32 build, name, u8 tunic} (sent unreliably until answered)
-    kWelcome,     // host -> guest: {u8 id, u8 tunic: the one asked for, or the next no one wears}
+    kWelcome,     // host -> guest: {u8 id, u8 tunic: the one asked for, or the next no one wears, u32 the link's number}
     kReject,      // host -> guest: text
     kJoinState,   // host -> guest: {u32 total, u32 at, bytes}: the host's portable state, in pieces
     kJoined,      // host -> all: {u8 id, u8 tunic, name}
     kLeft,        // host -> all: {u8 id}
-    kBye,         // either way: leaving (sent a few times, unreliably)
+    kBye,         // either way: leaving (sent a few times, unreliably; message id 0, then the link's number from the welcome)
     kFired,       // any -> host -> others: a cannon shot (step 3)
     kSeaEvent,    // host -> guests (step 4)
     kHit,         // guest -> host (step 4)
@@ -49,15 +53,15 @@ enum Msg : uint8_t {
 enum class Role { kOff, kHost, kGuest };
 Role role();
 int my_id();                     // 0 is the host
-const char* status();            // one line for the menu: "Hosting on 7777, 2 players, ping 3 ms"
+std::string status();            // one line for the menu: "Hosting on 7777, 2 players, ping 3 ms" (a copy: any thread)
 uint32_t build_hash();           // FNV-1a of the source commit (with local changes: of this executable)
 
 // start or stop; WWHD_COOP=host[:port] or join:<addr>[:port] (with WWHD_COOP_NAME, WWHD_COOP_TUNIC) at the first step
 bool start(Role r, const std::string& addr, int port, const std::string& my_name, int my_tunic, std::string& why);
 void stop(const char* why);
 
-// queue a reliable message to one player (-1: everyone this game talks to)
-void send(int to, Msg type, const std::string& body);
+// queue a reliable message to one player (-1: everyone this game talks to); a body over kMaxBody is refused (false)
+bool send(int to, Msg type, const std::string& body);
 // unreliable: this game's newest snapshot of kind k (a pose, the ship), sent at the next tick to everyone
 void put_state(uint8_t kind, const std::string& body);
 // unreliable, a stream: added to what of kind k goes at the next tick (voice frames: none overwritten)
@@ -73,7 +77,8 @@ struct Handler {
 void poll(Handler& h);
 uint32_t now_ms();
 int ping_ms(int id);
-const std::string& name(int id);
+std::string name(int id);      // a copy: any thread (the menu's)
+std::string cap_name(const std::string& s);  // at most kMaxName bytes, whole characters
 int tunic(int id);
 bool connected(int id);
 

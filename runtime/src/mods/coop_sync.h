@@ -25,7 +25,7 @@ struct Settings {
 };
 Settings settings();
 void set_settings(const Settings& s);  // the menu (any thread); a running session restarts with them
-const char* status();
+std::string status();  // (a copy: any thread)
 constexpr const char* kTunics[] = {"Green", "Red", "Blue", "Purple"};
 
 // every step, also at the title: the session started or stopped as the toggle says, the socket read and written
@@ -71,5 +71,8 @@ bool anyone_in(const char stage[8]);
 // (the menu, any thread) this game's Link taken beside player id, where their newest pose is (a warp, as the mods'
 // warps go: their stage, room and place)
 void go_to(int id);
+// the other players at sea (the stage "sea"), for the sea chart's markers (aspect.cpp; any thread): world x, z, heading
+struct MapMark { float x, z; int16_t yaw; int tunic; };  // tunic: 0 green, 1 red, 2 blue, 3 purple (coop_net)
+std::vector<MapMark> map_marks();
 
 }  // namespace mods::coop::sync

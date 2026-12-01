@@ -42,7 +42,7 @@ constexpr uint8_t kFlying = 2, kHurt = 4;  // a pose's flags: Medli flying; Link
 constexpr uint16_t kShipFile = 0x8000;      // a held model's file is of the boat's archive, not Link's
 constexpr uint32_t kMdlJoints = 0x2C, kJntMtx = 0x10, kJntNum = 0x2C, kMdlBase = 0xC8;
 constexpr int kMaxModels = 64, kMaxJoints = 128;
-constexpr uint32_t kSwBlur = 0x73EC, kTrailPts = 2 * 60 * 3;  // Link's sword trail; its points (base, tip) at +0xBC, +0x38C
+constexpr uint32_t kSwBlur = 0x73EC;  // Link's sword trail (daPy_swBlur_c); its points (base, tip) at +0xBC, +0x38C (kTrailPts)
 const uint32_t kPlay = GD(0x1046F0B0);
 const uint32_t kStage = kPlay + 0x5134;
 
@@ -221,12 +221,20 @@ void load_ghost(const char* spec) {
 // makes none is not tried again)
 void make_held(Cpu* c, int i, const Model& m) {
     for (const Held& h : g_held[i]) if (h.file == m.file) return;
+    if (g_held[i].size() >= (size_t)kMaxHeldPerPuppet) {  // (each copy is a heap of the game's: a peer can't make more)
+        static bool told[kPuppets];
+        if (!told[i]) told[i] = true, trace("coop: puppet %d holds %d models already: file %u not made", i, kMaxHeldPerPuppet, m.file);
+        return;
+    }
     static const uint32_t arc = [] {  // "Link", as initModel passes it (the text, then the string class's vtable); "Ship"
         const uint32_t b = mem::host_alloc(16);
         st32(b, GD(0x101CEB48)), st32(b + 4, GD(0x10034B24)), st32(b + 8, GD(0x101D034C)), st32(b + 12, GD(0x10034B24));
         return b;
     }();
-    const uint32_t data = guest_call(c, GC(0x026066C4), {ld32(GD(0x101F4F28)), arc + (m.file & kShipFile ? 8u : 0u), (uint32_t)(m.file & ~kShipFile)});
+    uint32_t data = guest_call(c, GC(0x026066C4), {ld32(GD(0x101F4F28)), arc + (m.file & kShipFile ? 8u : 0u), (uint32_t)(m.file & ~kShipFile)});
+    // a model's file only (its BFRES FMDL, as skeleton() reads it): the archive lookup gives any resource by its number,
+    // and an animation or texture made as a model reads garbage counts and pointers
+    if (data && ld32(ld32(data)) != 0x464D444C) data = 0;  // "FMDL"
     uint32_t heap = data ? guest_call(c, GC(0x025E3528), {0, 0}) : 0, model = 0;  // mDoExt_createSolidHeapFromGame
     if (heap) {
         const uint32_t was = guest_call(c, GC(0x027EC220), {heap});  // JKRHeap::becomeCurrentHeap
@@ -894,91 +902,6 @@ void effect_at(Cpu* c, const Effect& e, const float pos[3], int16_t yaw) {
     guest_call(c, GC(0x025A847C), {ld32(kPlay + 0x5AB0), 0, e.id, buf, buf + 0xC, 0, 0xFF, 0});
 }
 
-void pack(const Pose& p, std::string& out) {
-    auto put_bytes = [&](const void* v, size_t n) { out.append((const char*)v, n); };
-    const size_t start = out.size();
-    uint32_t size = 0;
-    put_bytes(&size, 4);  // filled in below
-    put_bytes(p.stage, 8), put_bytes(&p.room, 1), put_bytes(&p.flags, 1), put_bytes(p.pos, 12), put_bytes(&p.yaw, 2);
-    put_bytes(&p.proc, 2), put_bytes(&p.equip, 2);
-    const uint8_t nm = (uint8_t)p.models.size();
-    put_bytes(&nm, 1);
-    for (const Model& m : p.models) {
-        const uint8_t nj = (uint8_t)m.j.size();
-        put_bytes(&m.k, 1), put_bytes(&m.shown, 4), put_bytes(&nj, 1);
-        if (m.k == kHeld) put_bytes(&m.file, 2), put_bytes(&m.diff, 4), put_bytes(&m.brk, 4);
-        for (const Joint& j : m.j) put_bytes(j.q, 8), put_bytes(j.t, 6), put_bytes(&j.s, 1);
-    }
-    put_bytes(&p.trail, 4);
-    if (p.trail > 0) {
-        put_bytes(&p.trail_idx, 4), put_bytes(&p.trail_color, 4), put_bytes(&p.trail_top, 4);
-        put_bytes(p.trail_pts.data(), 2 * p.trail_pts.size());
-    }
-    put_bytes(&p.chain, 2);
-    if (p.chain) put_bytes(p.chain_root, 6), put_bytes(p.chain_angle, 4);
-    const uint8_t nr = (uint8_t)(p.rope_pts.size() / 3);
-    put_bytes(&nr, 1);
-    if (nr) put_bytes(&p.rope_width, 4), put_bytes(p.rope_pts.data(), 6 * nr);
-    size = (uint32_t)(out.size() - start);
-    memcpy(&out[start], &size, 4);
-}
-
-bool unpack(const uint8_t* d, size_t n, Pose& p, size_t* used) {
-    size_t o = 0;
-    auto get = [&](void* v, size_t k) {
-        if (o + k > n) return false;
-        memcpy(v, d + o, k), o += k;
-        return true;
-    };
-    uint32_t size = 0;
-    if (!get(&size, 4) || size > n || size < 35) return false;
-    n = size;
-    uint8_t nm = 0;
-    if (!get(p.stage, 8) || !get(&p.room, 1) || !get(&p.flags, 1) || !get(p.pos, 12) || !get(&p.yaw, 2) ||
-        !get(&p.proc, 2) || !get(&p.equip, 2) || !get(&nm, 1))
-        return false;
-    p.models.resize(nm);
-    for (Model& m : p.models) {
-        uint8_t nj = 0;
-        if (!get(&m.k, 1) || !get(&m.shown, 4) || !get(&nj, 1)) return false;
-        if (m.k == kHeld && (!get(&m.file, 2) || !get(&m.diff, 4) || !get(&m.brk, 4))) return false;
-        m.j.resize(nj);
-        for (Joint& j : m.j)
-            if (!get(j.q, 8) || !get(j.t, 6) || !get(&j.s, 1)) return false;
-    }
-    if (!get(&p.trail, 4)) return false;
-    if (p.trail > 0) {
-        p.trail_pts.resize(kTrailPts);
-        if (!get(&p.trail_idx, 4) || !get(&p.trail_color, 4) || !get(&p.trail_top, 4) || !get(p.trail_pts.data(), 2 * kTrailPts)) return false;
-    }
-    uint8_t nr = 0;
-    if (!get(&p.chain, 2) || (p.chain && (!get(p.chain_root, 6) || !get(p.chain_angle, 4))) || !get(&nr, 1)) return false;
-    if (p.chain > 300 || nr > 200) return false;  // the sender's own caps; a rope line is made for 200 points (make_rope)
-    p.rope_pts.resize(3 * nr);
-    if (nr && (!get(&p.rope_width, 4) || !get(p.rope_pts.data(), 6 * nr))) return false;
-    if (used) *used = size;
-    return o == size;
-}
-
-void blend(const Pose& a, const Pose& b, float t, Pose& out) {
-    out = b;
-    for (int i = 0; i < 3; i++) out.pos[i] = a.pos[i] + (b.pos[i] - a.pos[i]) * t;
-    out.yaw = (int16_t)(a.yaw + (int16_t)(b.yaw - a.yaw) * t);
-    for (Model& m : out.models)
-        for (const Model& n : a.models) {
-            if (n.k != m.k || n.file != m.file || n.j.size() != m.j.size()) continue;
-            for (size_t i = 0; i < m.j.size(); i++) {
-                const Joint &x = n.j[i], &y = m.j[i];
-                const int dot = x.q[0] * y.q[0] + x.q[1] * y.q[1] + x.q[2] * y.q[2] + x.q[3] * y.q[3], sign = dot < 0 ? -1 : 1;
-                Joint& o = m.j[i];
-                for (int e = 0; e < 4; e++) o.q[e] = (int16_t)std::lround(sign * x.q[e] + (y.q[e] - sign * x.q[e]) * t);  // (put() normalises)
-                for (int e = 0; e < 3; e++) o.t[e] = (int16_t)std::lround(x.t[e] + (y.t[e] - x.t[e]) * t);
-                o.s = (uint8_t)std::lround(x.s + (y.s - x.s) * t);
-            }
-            break;
-        }
-}
-
 bool own_pose(Pose& out) {
     if (g_have) out = g_pose;
     return g_have;
@@ -1167,11 +1090,14 @@ extern "C" void f_025E2E5C_orig(Cpu* c);
 // puppet i's copy of Link's model k, posed and entered as Link's own, each once a draw
 static uint32_t g_link_drawing = 0;
 static uint64_t g_entered[kPuppets];  // models entered this draw, by bit k
+static uint32_t g_held_entered[kPuppets];  // held copies entered this draw, by their place in g_held
+static int32_t g_bomb_file = -1;  // the bomb's model file in Link's archive, as this game's own bomb drew (-1: not yet)
 static void enter(Cpu* c, uint32_t link, int i, const Model& m) {
     const Puppet& u = g_puppet[i];
     uint32_t twin = 0;
     if (m.k == kHeld) {
-        for (const Held& h : g_held[i]) if (h.file == m.file) twin = h.model;
+        for (size_t h = 0; h < g_held[i].size() && h < 32; h++)
+            if (g_held[i][h].file == m.file && !(g_held_entered[i] >> h & 1)) g_held_entered[i] |= 1u << h, twin = g_held[i][h].model;
     } else if (m.k < g_models.size() && m.k < 64 && !(g_entered[i] >> m.k & 1)) {
         g_entered[i] |= 1ull << m.k, twin = g_models[m.k].twin[i];
     }
@@ -1190,7 +1116,9 @@ static void enter(Cpu* c, uint32_t link, int i, const Model& m) {
     }
     // a bomb's fuse warning (its red): Link's bomb brk (+0x44D4, on the bomb's model data, which its copies share) at the
     // frame that player's bomb drew with, as daBomb_c::draw_norm (020C4398) sets it (mDoExt_brkAnm::entry 025E83FC)
-    if (m.k == kHeld && m.brk >= 0) {
+    // (only on the bomb's own model data: on another's, the bomb's material binding would stay on it, which this game's
+    // Link shares; known once this game drew a bomb of its own)
+    if (m.k == kHeld && m.brk >= 0 && m.file == g_bomb_file) {
         const uint32_t r3 = c->r[3];
         c->f[1].ps0 = m.brk;
         guest_call(c, GC(0x025E83FC), {link + 0x44D4, ld32(twin + 0xAC)});
@@ -1289,7 +1217,10 @@ extern "C" void hook_027F583C(Cpu* c) {
     for (int i = 0; i < kPuppets; i++)
         if (g_puppet[i].shown && g_models[k].twin[i] && !((g_puppet[i].pose.flags >> 4 & 3) && body_part(k)))
             for (const Model& m : g_puppet[i].pose.models)
-                if (m.k == k) joint_without(model, joint, m.shown, [&] { c->r[3] = g_models[k].twin[i], c->r[4] = joint, f_027F583C_orig(c); });
+                if (m.k == k) {  // (once: unpack refuses a model twice, and a joint entered twice would loop the draw)
+                    joint_without(model, joint, m.shown, [&] { c->r[3] = g_models[k].twin[i], c->r[4] = joint, f_027F583C_orig(c); });
+                    break;
+                }
     c->r[3] = r3, c->r[4] = r4;
 }
 
@@ -1299,6 +1230,7 @@ extern "C" void hook_023D9820(Cpu* c) {
     const uint32_t link = c->r[3];
     if (g_want) g_taking = Pose{};
     for (uint64_t& e : g_entered) e = 0;
+    for (uint32_t& e : g_held_entered) e = 0;
     g_in_draw = true, g_link_drawing = link, g_body_k = index_of(ld32(link + 0x448)), g_char_entered = 0;
     g_viewed.clear();
     f_023D9820_orig(c);
@@ -1322,6 +1254,10 @@ extern "C" void hook_023D9820(Cpu* c) {
                 const float l[3] = {co * d[0] - s * d[2], d[1], s * d[0] + co * d[2]};
                 for (int e = 0; e < 3; e++) g_taking.trail_pts[3 * i + e] = (int16_t)std::clamp<long>(std::lround(l[e] * 4), -32768, 32767);
             }
+        }
+        if (g_taking.trail > 0 && !trail_ok(g_taking)) {  // (the others would drop it: the ranges in coop_pose.h are wrong)
+            static int told = 0;
+            if (told++ < 5) mods::trace("coop: own sword trail out of range: %d %d %d", g_taking.trail, g_taking.trail_idx, g_taking.trail_color);
         }
         g_taking.flags = (uint8_t)(g_own_char << 4 | (g_fly.left ? kFlying : 0) | (flashing(link) ? kHurt : 0));
         // in first person Link draws no head (nor what his head holds): the others see the models he drew before, as
@@ -1351,7 +1287,7 @@ extern "C" void hook_023D9820(Cpu* c) {
     for (int i = 0; i < kPuppets; i++) {
         const Puppet& u = g_puppet[i];
         const uint32_t mine = ld32(link + kSwBlur);
-        if (!u.shown || u.pose.trail <= 0 || u.pose.trail_pts.size() != kTrailPts || !mine) continue;
+        if (!u.shown || !trail_ok(u.pose) || !mine) continue;  // (unpack checked it; a blend keeps b's)
         uint32_t& b = blurs[i];
         if (!b) b = mem::host_alloc(0x1243C, 0x20), guest_call(c, GC(0x0240F564), {b});
         st32(b + 0x9C, (uint32_t)u.pose.trail), st32(b + 0xA0, (uint32_t)u.pose.trail_idx), st32(b + 0xA4, (uint32_t)u.pose.trail_color);
@@ -1406,7 +1342,7 @@ static void item_drawn(uint32_t model) {
     take(g_item_models, -1, &made, model, link);
     // a bomb (not a Bomb Flower: daBomb_c mType +0x5C8 1) as its draw_norm left Link's bomb brk: its fuse warning
     if (items::mine(g_drawing) == 0x126 && ld32(g_drawing + 0x5C8) != 1 && !g_item_models.empty() && g_item_models.back().file == made.file)
-        g_item_models.back().brk = f32(link + 0x44D8);
+        g_item_models.back().brk = f32(link + 0x44D8), g_bomb_file = made.file;
 }
 extern "C" void f_025D4654_orig(Cpu* c);
 // one of Link's items drawn: the hookshot's chain (its links +0xD504, angles +0x328, from his hand: Link +0x72F0) and the

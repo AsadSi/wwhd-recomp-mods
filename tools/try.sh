@@ -10,7 +10,7 @@ ours() { for p in $(pgrep -x wwhd); do [ "$(lsof -a -p "$p" -d cwd -Fn 2>/dev/nu
 # a second copy alongside (tools/duo.sh): TAG names its live pad, screenshots, trace and user folder; SAVE its save folder
 T="${TAG:+-$TAG}"
 [ -n "${TAG:-}" ] && export WWHD_USER_DIR="$ROOT/build/try/user$T"
-[ -f "$ROOT/save/haunted.wwstate" ] || { echo "save/haunted.wwstate is missing."; exit 1; }
+[ -n "${OWN_SAVE:-}" ] || [ -f "${STATE_FILE:-$ROOT/save/haunted.wwstate}" ] || { echo "${STATE_FILE:-save/haunted.wwstate} is missing (OWN_SAVE=1: play your own Quest Log instead)."; exit 1; }
 SPOOKY=(NIGHT_DEAD HAUNTED_SEA STORM FOG GIANT_SEAHATS PHANTOM_GANON HORROR_AUDIO DEEP LEVIATHAN MOLGERA PHANTOM_STALKER BIG_SHIP BEEDLE_SHIP
         DEAD_CALM PHOTO_MODE SECOND_GUNNER BLOOD_MOON CYCLONES MAELSTROM ARMADA BIG_OCTO WRONG_LION DROWNED BOARDING TIME
         RAFT FAIR_WIND SCARE_PACING SHIP_UPGRADES WARP HELMAROC TP_DARKNUTS)
@@ -228,6 +228,16 @@ if [ -n "${RECORD:-}" ]; then
 fi
 # OWN_SAVE=1: no test state and no presses through the title: you pick and play a Quest Log yourself
 # STATE_FILE: another state (save/coop-dock.wwstate: Windfall's dock on foot, bombs on X, boomerang on Y, hookshot on R)
-STATE="WWHD_PORTABLE_LOAD=${STATE_FILE:-$ROOT/save/haunted.wwstate} WWHD_QUICK_BOOT=1"  # (uncapped until it has arrived)
-[ -n "${OWN_SAVE:-}" ] && STATE= SKIP=
-cd "$ROOT" && env $EXTRA ${MORE:-} $SKIP WWHD_PROBE="$ROOT/build/try/probe$T.txt" WWHD_SCREENSHOT_DIR="$ROOT/build/try/shots$T" WWHD_LIVE_PAD="$ROOT/build/try/pad$T.txt" $STATE WWHD_MODS_TRACE="$TRACE" ./build/cmake/wwhd ${SAVE:+--save "$SAVE"}
+STATE=("WWHD_PORTABLE_LOAD=${STATE_FILE:-$ROOT/save/haunted.wwstate}" WWHD_QUICK_BOOT=1)  # (uncapped until it has arrived)
+[ -n "${OWN_SAVE:-}" ] && STATE=() SKIP=
+# EXTRA and MORE hold NAME=value words, split as the shell would: a quoted value keeps its spaces
+# (MORE="WWHD_TEST_STAGE='Obombh 0 0' WWHD_COOP=host:7777"), not cut at each space
+VARS=()
+while IFS= read -r -d '' w; do VARS+=("$w"); done < <(python3 -I -c 'import shlex, sys
+sys.stdout.write("".join(w + "\0" for w in shlex.split(sys.argv[1])))' "$EXTRA ${MORE:-} $SKIP")
+for w in ${VARS[@]+"${VARS[@]}"}; do [[ "$w" == [A-Za-z_]*=* ]] || { echo "try.sh: not NAME=value: $w"; exit 1; }; done
+RUN=(env ${VARS[@]+"${VARS[@]}"} WWHD_PROBE="$ROOT/build/try/probe$T.txt" WWHD_SCREENSHOT_DIR="$ROOT/build/try/shots$T" WWHD_LIVE_PAD="$ROOT/build/try/pad$T.txt"
+     ${STATE[@]+"${STATE[@]}"} WWHD_MODS_TRACE="$TRACE" ./build/cmake/wwhd ${SAVE:+--save "$SAVE"})
+# TRY_DRY=1: print the command, one word a line, and don't start the game (tools/try_test.sh)
+[ -n "${TRY_DRY:-}" ] && { printf '%s\n' "${RUN[@]}"; exit 0; }
+cd "$ROOT" && "${RUN[@]}"

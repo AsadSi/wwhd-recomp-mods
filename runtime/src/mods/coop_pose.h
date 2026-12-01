@@ -12,6 +12,13 @@ struct Cpu;
 namespace mods::coop {
 
 constexpr int kPuppets = 3;  // up to three other players
+// what a peer's pose may hold (unpack refuses more): models (Link's own, at most 64, and what he holds), each puppet's
+// copies of held models, the sword trail's points (60 base and 60 tip, x, y, z) and its fields' ranges as the game's
+// daPy_swBlur_c has them (60 points; colour 0 normal, 1 elixir soup, 2 parry)
+constexpr int kMaxPoseModels = 96, kMaxHeldPerPuppet = 8;
+constexpr uint32_t kTrailPts = 2 * 60 * 3;
+constexpr int32_t kTrailMax = 60, kTrailColors = 3;
+constexpr float kMaxPlace = 1e6f;  // a pose's place, at most this far from the middle on each axis
 
 struct Joint { int16_t q[4], t[3]; uint8_t s; };  // rotation (x32767), translation (x8), uniform scale (x64)
 constexpr uint8_t kHeld = 0xFF;  // a model's k: one Link makes as he takes it out (his sword, an item), by its file
@@ -26,7 +33,7 @@ struct Model {
 struct Pose {
     char stage[8] = {};
     int8_t room = 0;
-    uint8_t flags = 0;           // kOnDeck: pos is ship-local (step 3)
+    uint8_t flags = 0;           // kOnDeck: pos is ship-local (step 3); kOnSea: sea_dy follows
     float pos[3] = {};
     int16_t yaw = 0;
     uint16_t proc = 0, equip = 0;
@@ -43,13 +50,23 @@ struct Pose {
     // the grappling hook's rope (daHimo2's line, +0x204C): its width and points relative to his place and heading (x4)
     float rope_width = 0;
     std::vector<int16_t> rope_pts;
+    // kOnSea: his height above his own game's waves (daSea_calcWave at his x, z): a boat's draft, Link's swim depth
+    float sea_dy = 0;
 };
+// a pose's flags bit 3: he is on the sea's surface (sailing the boat, swimming), sea_dy sent with it. Each game runs its
+// own sea, so the others show him at their own waves there plus sea_dy (coop_sync.cpp), not at his height
+constexpr uint8_t kOnSea = 8;
+constexpr float kSeaDyMax = 1000;  // unpack refuses a sea_dy past this (the sender sends one within 300)
 
-// the bytes of a pose (the recorder's frame and the network's), and back
+// the bytes of a pose (the recorder's frame and the network's), and back (coop_pose_wire.cpp). unpack refuses a pose
+// with a non-finite float, a place past kMaxPlace, a model twice, more models or rope or chain points than the caps,
+// a sea_dy past kSeaDyMax; a sword trail out of the game's ranges is dropped (the pose kept, without it)
 void pack(const Pose& p, std::string& out);
 bool unpack(const uint8_t* d, size_t n, Pose& p, size_t* used = nullptr);
+bool trail_ok(const Pose& p);  // its sword trail's fields in the game's ranges (the sender checks its own too)
 
-// a pose between two, t 0..1: the place, the heading the short way, and each joint of the models both have
+// a pose between two, t 0..1: the place, the heading the short way, each joint of the models both have, and sea_dy
+// when both are on the sea
 void blend(const Pose& a, const Pose& b, float t, Pose& out);
 
 // the real Link's pose from his last draw (step() asks for a new one each logic step); false until one is taken

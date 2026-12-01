@@ -12,6 +12,8 @@
 // a locked door has no lock (dDoor_info_c), a ladder is down (kKinds below). The process names are the game's own
 // (its object name table), as the HD game numbers processes its own way.
 #include "coop_progress.h"
+#include "coop_item_ids.h"
+#include "coop_progress_fields.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,39 +35,9 @@ namespace {
 const uint32_t kSaveInfoPtr = GD(0x101F84DC);  // dComIfGs save area, dSv_info_c at +0x20 (savestate.cpp)
 const uint32_t kNextStage = GD(0x1046F0B0) + 0x5140;  // dStage_nextStage_c, enabled at +12
 constexpr uint32_t kInfo = 0x20, kLive = 0x778, kStageNo = 0x79C, kDataNum = 0x1290;  // dSv_info_c: mMemory, mDan.mStageNo, mDataNum
-constexpr uint16_t kTable = 0x380, kMemSize = 0x24, kStages = 16, kSaveSize = 0x778;
 constexpr int kReplaced = 40;  // more fields changed in one step than play does: the save data was replaced (a load)
 
-enum Mode : uint8_t { kBits, kSet, kMax, kBottle };  // kBottle: a new bottle is the others' as an empty one
-struct Field { uint16_t off, size; Mode mode; };
-
-std::vector<Field> fields() {
-    std::vector<Field> f = {
-        {0x000, 2, kMax},      // dSv_player_status_a_c: max life (heart containers and pieces)
-        {0x00E, 3, kSet},      //   sword, shield, bracelets (mSelectEquip)
-        {0x012, 1, kMax},      //   wallet size
-        {0x013, 1, kMax},      //   max magic
-        {0x051, 21, kBits},    // dSv_player_get_item_c
-        {0x06E, 1, kMax}, {0x06F, 1, kMax}, {0x070, 1, kMax},  // dSv_player_item_max_c: arrows, bombs
-        {0x0B4, 13, kBits},    // dSv_player_collect_c: collected items, songs, Triforce, pearls
-        {0x0C4, 0x84, kBits},  // dSv_player_map_c: charts, sea map
-        {0x5C0, 0x64, kBits},  // dSv_ocean_c: salvage
-        {0x624, 0x100, kBits}, // dSv_event_c: the story
-    };
-    for (uint16_t i = 0; i < 21; i++)  // dSv_player_item_c, dInvSlot_* (bottles 14-17)
-        f.push_back({(uint16_t)(0x03C + i), 1, i >= 14 && i <= 17 ? kBottle : kSet});
-    for (uint16_t s = 0; s < kStages; s++) {  // dSv_memBit_c of each stage
-        const uint16_t m = kTable + s * kMemSize;
-        f.push_back({m, 4, kBits});                 // chests
-        f.push_back({(uint16_t)(m + 0x04), 16, kBits});  // switches 0-127
-        f.push_back({(uint16_t)(m + 0x14), 4, kBits});   // pickups
-        f.push_back({(uint16_t)(m + 0x18), 8, kBits});   // visited rooms
-        f.push_back({(uint16_t)(m + 0x20), 1, kSet});    // small keys
-        f.push_back({(uint16_t)(m + 0x21), 1, kBits});   // map, compass, big key, boss beaten, heart taken, boss met
-    }
-    return f;
-}
-const std::vector<Field> kFields = fields();
+const std::vector<Field>& kFields = fields();
 
 const uint32_t kActorQueue = GD(0x101F3328);  // g_fopAcTg_Queue: node next +8, actor +0xC (turbo.cpp)
 const uint32_t kObjNames = GD(0x101EBFDC);    // the object name table: name[8], s16 process, s8 subtype, u8 (extras.cpp)
@@ -99,42 +71,11 @@ void read(uint32_t info, std::vector<uint8_t>& out) {
     out.resize(kSaveSize);
     for (uint16_t o = 0; o < kSaveSize; o++) out[o] = ld8(at(info, o));
 }
-uint32_t value(const uint8_t* p, int n) {
-    uint32_t v = 0;
-    for (int i = 0; i < n; i++) v = v << 8 | p[i];
-    return v;
-}
 
 // the others' changes in; out: the fields as they are now ("04A=50 66B=03"), for the trace
 std::string put_in(uint32_t info, const std::string& m) {
-    const auto* d = (const uint8_t*)m.data();
-    std::string done;
-    for (size_t i = 0; i + 3 <= m.size();) {
-        const uint16_t off = (uint16_t)(d[i] | d[i + 1] << 8);
-        const uint8_t size = d[i + 2];
-        const Field* f = nullptr;
-        for (const Field& k : kFields) if (off >= k.off && off + size <= k.off + k.size) { f = &k; break; }
-        const size_t len = 3 + size * (f && f->mode == kBits ? 2 : 1);
-        if (!f || i + len > m.size()) break;  // (the same build on both: not expected)
-        const uint8_t* v = d + i + 3;
-        if (f->mode == kBits) {
-            for (int b = 0; b < size; b++) {
-                const uint32_t a = at(info, off + b);
-                st8(a, (uint8_t)((ld8(a) & ~v[size + b]) | (v[b] & v[size + b])));
-            }
-        } else if (f->mode == kBottle) {
-            if (ld8(at(info, off)) == 0xFF && v[0] != 0xFF) st8(at(info, off), 0x50);  // dItemNo_EMPTY_BOTTLE_e
-        } else {
-            uint8_t cur[4];
-            for (int b = 0; b < size; b++) cur[b] = ld8(at(info, off + b));
-            if (f->mode == kSet || value(v, size) > value(cur, size))
-                for (int b = 0; b < size; b++) st8(at(info, off + b), v[b]);
-        }
-        char t[16];
-        snprintf(t, sizeof t, " %03X=%02X", off + size - 1, ld8(at(info, off + size - 1)));  // (its last byte)
-        done += t, i += len;
-    }
-    return done;
+    return put_fields((const uint8_t*)m.data(), m.size(), [&](uint16_t off) { return ld8(at(info, off)); },
+                      [&](uint16_t off, uint8_t v) { st8(at(info, off), v); });
 }
 
 // a process name from the object name table (-1: none)
@@ -231,11 +172,13 @@ void catch_up(Cpu* c, int cur) {
 // by its animation, opening and closing in one (about 2 s): its openInit's first part done here (the animation of its
 // way, pushed or pulled, from its archive, started on its model), not the rest (the doors' common init, which places
 // this game's Link), then played each step until done
-struct DoorKind { int16_t proc; uint32_t amount; float full, open_speed, open_step, close_speed, close_step; uint32_t calc, action; };
-const DoorKind kDoorKinds[] = {{0x12C, 0x4F0, 300, 30, 4, 60, 6, GC(0x02125FA4), 0x4EC},   // door10 (m358, speedF +0x370)
-                               {0x12D, 0x4B4, 200, 20, 2, 20, 2, GC(0x02127FC0), 0x4AC}};  // door12 (m31C)
+struct DoorKind { int16_t proc; uint32_t amount; float full, open_speed, open_step, close_speed, close_step; uint32_t calc, action, model; };
+const DoorKind kDoorKinds[] = {{0x12C, 0x4F0, 300, 30, 4, 60, 6, GC(0x02125FA4), 0x4EC, 0x358},   // door10 (model m358, speedF +0x370)
+                               {0x12D, 0x4B4, 200, 20, 2, 20, 2, GC(0x02127FC0), 0x4AC, 0x31C}};  // door12 (model m31C)
 constexpr int16_t kKnob = 0x131;  // daKnob00 (its model +0x500, mBckAnm +0x504, flags +0x5A6)
-struct DoorMove { int16_t proc; float x, z; bool open; int steps; uint8_t way; };
+struct DoorMove { int16_t proc; float x, z; bool open; int steps; uint8_t way; char stage[8]; };
+// a game heap pointer (MEM2): an actor's model, once its create has made it (until then 0)
+bool in_heap(uint32_t p) { return p >= 0x10000000 && p < 0x50000000; }
 uint32_t bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 std::vector<DoorMove> g_doors;
 const DoorKind* door_kind(int16_t proc) {
@@ -248,6 +191,8 @@ bool knob(Cpu* c, uint32_t a, const DoorMove& d) {
         static const uint32_t arc = mem::host_alloc(8);  // (its archive's names, as the door passes them)
         st32(arc, GD(0x100134A0)), st32(arc + 4, GD(0x100132F8));
         const uint32_t res = guest_call(c, GC(0x026066C4), {ld32(GD(0x101F4F28)), arc, ld32(GD(0x101B8628) + 4 * (d.way & 3))});
+        const uint32_t model = ld32(a + 0x500);
+        if (!res || !in_heap(model) || !ld32(model + 0xAC)) return true;  // (not made yet, or its swing not found: left alone)
         const double f1 = c->f[1].ps0;
         c->f[1].ps0 = ldf32(GD(0x100133C0));
         guest_call(c, GC(0x025E8508), {a + 0x504, ld32(ld32(a + 0x500) + 0xAC), res, 1, 0, 0, 0xFFFFFFFF, 1});  // (mBckAnm.init)
@@ -270,7 +215,12 @@ void move_doors(Cpu* c) {
                 std::fabs(ldf32(o + kHome) - d.x) < 1 && std::fabs(ldf32(o + kHome + 8) - d.z) < 1)
                 a = o;
         // (not one going through it here as well: its own event moves it; door10/12's action 3, a knob door's 2)
-        if (!a || (d.proc == kKnob ? ld8(a + 0x5A4) == 2 : ld8(a + k->action) == 3) || ++d.steps > 300) { it = g_doors.erase(it); continue; }
+        // (gone, another stage now, not made yet, or going through it here as well: its own event moves it)
+        if (!a || memcmp(d.stage, mem::ptr(GD(0x1046F0B0) + 0x5134), 8) || (d.proc != kKnob && !in_heap(ld32(a + k->model))) ||
+            (d.proc == kKnob ? ld8(a + 0x5A4) == 2 : ld8(a + k->action) == 3) || ++d.steps > 300) {
+            it = g_doors.erase(it);
+            continue;
+        }
         if (d.proc == kKnob) { it = knob(c, a, d) ? g_doors.erase(it) : it + 1; continue; }
         // (opened and no close came in 3 s: closed as its own would be)
         if (d.open && d.steps > 90) d.open = false, d.steps = 0;
@@ -293,6 +243,7 @@ void door_moved(const uint8_t* d, size_t n) {
     memcpy(&proc, d + 8, 2), memcpy(&m.x, d + 10, 4), memcpy(&m.z, d + 14, 4);
     if ((!door_kind(proc) && proc != kKnob) || !std::isfinite(m.x) || !std::isfinite(m.z)) return;
     m.proc = proc, m.open = d[18] != 0, m.way = n > 19 ? d[19] : 0;
+    memcpy(m.stage, d, 8);
     for (DoorMove& o : g_doors)
         if (o.proc == m.proc && o.x == m.x && o.z == m.z) return void(o = m);
     if (g_doors.size() < 8) g_doors.push_back(m);
@@ -353,6 +304,8 @@ void step(Cpu* c, bool live) {
         changed++;
         if (char t[8]; said.size() < 64) snprintf(t, sizeof t, " %03X", f.off), said += t;
         if (f.mode != kBits) {
+            for (uint16_t b = f.off; b < f.off + f.size; b++)  // (the others would refuse it: coop_item_ids.h lacks it)
+                if (!item_ok(b, now[b])) mods::trace("coop: progress: own %03X=%02X is not in coop_item_ids.h", b, now[b]);
             out += std::string{(char)(f.off & 0xFF), (char)(f.off >> 8), (char)f.size};
             out.append((const char*)&now[f.off], f.size);
             continue;
